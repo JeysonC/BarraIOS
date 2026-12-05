@@ -2966,7 +2966,9 @@ namespace BarraIOS
                 if (code == ABN_POSCHANGED) Posicionar();
                 else if (code == ABN_FULLSCREENAPP)
                 {
-                    pantallaCompleta = m.LParam != IntPtr.Zero;
+                    bool completa = m.LParam != IntPtr.Zero;
+                    if (completa && BarraIOS.Dock.EsCaptura()) { base.WndProc(ref m); return; } // captura: el notch se queda
+                    pantallaCompleta = completa;
                     TopMost = !pantallaCompleta;
                     if (pantallaCompleta) { SendToBack(); isla.Cerrar(); }
                 }

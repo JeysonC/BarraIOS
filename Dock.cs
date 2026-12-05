@@ -789,6 +789,7 @@ namespace BarraIOS
         {
             base.OnLoad(e);
             DockActivo = true;
+            EscucharBarra(true);
             if (Config.LeerInt("BarraOculta", 0) == 1 && BarraWindowsOculta()) Revelar(false);
             // Con la barra de Windows escondida, su animación solo desvanece la ventana:
             // se sustituye por una igual a la de Windows 11 que va hacia el icono del dock
@@ -820,6 +821,7 @@ namespace BarraIOS
             try { DeregisterShellHookWindow(Handle); } catch { }
             if (animWindowsApagada) { FijarAnimacionWindows(true); animWindowsApagada = false; }
             DockActivo = false;
+            EscucharBarra(false);
             Revelar(true); // por seguridad: sin dock, la barra de Windows vuelve a estar disponible
             if (registrada)
             {
@@ -927,7 +929,9 @@ namespace BarraIOS
                 else if (code == ABN_FULLSCREENAPP)
                 {
                     // En juegos y videos a pantalla completa el dock se quita del camino
-                    pantallaCompleta = m.LParam != IntPtr.Zero;
+                    bool completa = m.LParam != IntPtr.Zero;
+                    if (completa && EsCaptura()) return; // captura de pantalla: el dock se queda
+                    pantallaCompleta = completa;
                     if (pantallaCompleta) Hide();
                     else { Show(); Pintar(); }
                 }
@@ -1882,9 +1886,72 @@ namespace BarraIOS
 
         public static bool OcultaDelTodo { get { return DockActivo && Config.LeerInt("BarraOculta", 0) == 1; } }
 
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(PUNTOW p);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+        static string ProgramaDe(IntPtr hwnd)
+        {
+            try
+            {
+                uint pid; GetWindowThreadProcessId(hwnd, out pid);
+                IntPtr h = OpenProcess(0x1000, false, pid);
+                if (h == IntPtr.Zero) return "";
+                try
+                {
+                    StringBuilder sb = new StringBuilder(512); int n = sb.Capacity;
+                    return QueryFullProcessImageName(h, 0, sb, ref n) ? Path.GetFileName(sb.ToString()).ToLowerInvariant() : "";
+                }
+                finally { CloseHandle(h); }
+            }
+            catch { return ""; }
+        }
+
+        // La capa de "Recortes" (Win+Shift+S, Impr Pant) ocupa toda la pantalla, pero no es un juego ni un video:
+        // el dock y el notch se quedan en su sitio (y salen en la captura)
+        public static bool EsCaptura()
+        {
+            string[] capturas = { "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe" };
+            IntPtr fg = GetForegroundWindow();
+            Rectangle pant = Screen.PrimaryScreen.Bounds;
+            PUNTOW c; c.x = pant.X + pant.Width / 2; c.y = pant.Y + pant.Height / 2;
+            IntPtr centro = GetAncestor(WindowFromPoint(c), 2); // GA_ROOT
+            foreach (IntPtr h in new IntPtr[] { fg, centro })
+            {
+                if (h == IntPtr.Zero) continue;
+                string prog = ProgramaDe(h);
+                if (Array.IndexOf(capturas, prog) >= 0) return true;
+            }
+            return false;
+        }
+
+        // ---------- La barra de Windows se esconde al instante si intenta aparecer ----------
+        delegate void EventoMostrar(IntPtr hook, uint ev, IntPtr hwnd, int idObj, int idHijo, uint hilo, uint tiempo);
+        [DllImport("user32.dll", EntryPoint = "SetWinEventHook")]
+        static extern IntPtr GanchoMostrar(uint min, uint max, IntPtr mod, EventoMostrar cb, uint pid, uint tid, uint flags);
+        static EventoMostrar cbMostrar;
+        static IntPtr hookMostrar;
+        static List<IntPtr> barrasConocidas = new List<IntPtr>();
+
+        static void EscucharBarra(bool on)
+        {
+            if (on && hookMostrar == IntPtr.Zero)
+            {
+                cbMostrar = AlMostrarse;
+                hookMostrar = GanchoMostrar(0x8002, 0x8002, IntPtr.Zero, cbMostrar, 0, 0, 0x0002); // EVENT_OBJECT_SHOW
+                barrasConocidas = Barras();
+            }
+            else if (!on && hookMostrar != IntPtr.Zero) { UnhookWinEvent(hookMostrar); hookMostrar = IntPtr.Zero; }
+        }
+
+        static void AlMostrarse(IntPtr hook, uint ev, IntPtr hwnd, int idObj, int idHijo, uint hilo, uint tiempo)
+        {
+            if (idObj != 0 || !barrasConocidas.Contains(hwnd)) return;
+            if (OcultaDelTodo && !Revelada) ShowWindow(hwnd, 0);
+        }
+
         // Si el Explorador la vuelve a mostrar (al reiniciarse, cambiar de pantalla…), se esconde otra vez
         static void Vigilar()
         {
+            barrasConocidas = Barras(); // por si el Explorador se reinició (ventanas nuevas)
             if (!OcultaDelTodo || Revelada) return;
             try { foreach (IntPtr h in Barras()) if (IsWindowVisible(h)) ShowWindow(h, 0); } catch { }
         }
