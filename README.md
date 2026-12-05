@@ -18,9 +18,6 @@ Es un solo programa ligero escrito en C#, sin instaladores ni dependencias: se c
 
 ![Dock con fondo transparente mate](capturas/dock.png)
 
-**Menú de opciones**
-
-![Menú del dock](capturas/menu-dock.png)
 
 ---
 
