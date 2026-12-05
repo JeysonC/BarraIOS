@@ -2781,6 +2781,7 @@ namespace BarraIOS
         System.Windows.Forms.Timer encima;
         ToolStripMenuItem[] itemsEstilo;
         ToolStripMenuItem itemSeg, itemInicio;
+        const string VERSION = "4 dic 2026 · 19:50";
 
         public Barra()
         {
@@ -3486,7 +3487,13 @@ namespace BarraIOS
             itemTaskbar = new ToolStripMenuItem("Ocultar la barra de tareas de Windows");
             itemTaskbar.Click += delegate { BarraIOS.Dock.BarraWindows(!BarraIOS.Dock.BarraWindowsOculta()); };
             menu.Items.Add(itemTaskbar);
-            menu.Opening += delegate { itemDock.Checked = DockAbierto; itemTaskbar.Checked = BarraIOS.Dock.BarraWindowsOculta(); };
+            menu.Opening += delegate
+            {
+                itemDock.Checked = DockAbierto;
+                itemTaskbar.Checked = BarraIOS.Dock.BarraWindowsOculta();
+                itemInicio.Checked = InicioActivo();
+                itemSeg.Checked = segundos;
+            };
 
             menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem tm = new ToolStripMenuItem("Administrador de tareas");
@@ -3495,6 +3502,12 @@ namespace BarraIOS
             ToolStripMenuItem salir = new ToolStripMenuItem("Salir");
             salir.Click += delegate { Close(); };
             menu.Items.Add(salir);
+
+            // Versión (para saber qué compilación está corriendo)
+            ToolStripMenuItem version = new ToolStripMenuItem("BarraIOS · " + VERSION);
+            version.Enabled = false;
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(version);
         }
 
         public void ElegirProyecto()
@@ -3624,7 +3637,7 @@ namespace BarraIOS
             if (!Preparados.Contains(m))
             {
                 Preparados.Add(m);
-                m.Opened += delegate { Redondear(m); if (!(m.OwnerItem != null)) { SetForegroundWindow(m.Handle); Vigilar(m); } };
+                m.Opened += delegate { Redondear(m); if (!(m.OwnerItem != null)) { try { SetForegroundWindow(m.Handle); } catch { } Vigilar(m); } };
             }
         }
 
@@ -3680,11 +3693,31 @@ namespace BarraIOS
 
             protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
             {
-                if (!e.Item.Selected || !e.Item.Enabled) return;
                 Graphics g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                RectangleF r = new RectangleF(4 * s, 1 * s, e.Item.Width - 8 * s, e.Item.Height - 2 * s);
-                D.Llenar(g, Hover, r, 4 * s);
+                if (e.Item.Selected && e.Item.Enabled)
+                {
+                    RectangleF r = new RectangleF(4 * s, 1 * s, e.Item.Width - 8 * s, e.Item.Height - 2 * s);
+                    D.Llenar(g, Hover, r, 4 * s);
+                }
+                // Opciones con icono que están activas: marca azul a la derecha (aquí se ve en todo el ancho)
+                ToolStripMenuItem mi = e.Item as ToolStripMenuItem;
+                if (mi != null && mi.Checked && mi.Tag is string && !mi.HasDropDownItems)
+                    Marca(g, e.Item.Width - 26 * s, e.Item.Height / 2f, mi.Enabled ? Acento : TextoOff);
+            }
+
+            // Marca de verificación dibujada (no depende de ninguna fuente)
+            static void Marca(Graphics g, float cx, float cy, Color c)
+            {
+                using (Pen p = new Pen(c, 1.8f * s))
+                {
+                    p.StartCap = p.EndCap = LineCap.Round;
+                    p.LineJoin = LineJoin.Round;
+                    g.DrawLines(p, new PointF[] {
+                        new PointF(cx - 5.5f * s, cy + 0.2f * s),
+                        new PointF(cx - 1.8f * s, cy + 3.8f * s),
+                        new PointF(cx + 5.5f * s, cy - 4f * s) });
+                }
             }
 
             protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
@@ -3716,16 +3749,14 @@ namespace BarraIOS
                 using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
                     RectangleF zonaIcono = new RectangleF(8 * s, 0, 24 * s, alto);
+                    // Activas: el icono se pinta de azul (además de la marca de la derecha)
                     if (glifo != null)
-                        using (SolidBrush b = new SolidBrush(c)) g.DrawString(glifo, fIconos, b, zonaIcono, sf);
-                    if (mi != null && mi.Checked)
-                    {
-                        // Con icono: la marca va a la derecha. Sin icono (Estilo, Tamaño…): a la izquierda.
-                        RectangleF zonaCheck = glifo != null
-                            ? new RectangleF(e.Item.Width - 34 * s, 0, 24 * s, alto)
-                            : zonaIcono;
-                        using (SolidBrush b = new SolidBrush(Acento)) g.DrawString("", fIconos, b, zonaCheck, sf);
-                    }
+                        using (SolidBrush b = new SolidBrush(mi != null && mi.Checked && mi.Enabled ? Acento : c))
+                            g.DrawString(glifo, fIconos, b, zonaIcono, sf);
+                    // Sin icono (opciones de Estilo, Tamaño, Fondo…): la marca va a la izquierda, en lugar del icono.
+                    // Con icono, la dibuja OnRenderMenuItemBackground a la derecha.
+                    if (mi != null && mi.Checked && glifo == null)
+                        Marca(g, zonaIcono.X + zonaIcono.Width / 2, alto / 2, Acento);
                 }
                 Rectangle tr = e.TextRectangle;
                 int tx = Math.Max(tr.X, (int)(42 * s)); // el texto empieza después del icono, como en Windows 11
