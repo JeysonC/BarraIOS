@@ -42,7 +42,7 @@ namespace BarraIOS
         float pL = float.NaN, pR = float.NaN, vL, vR; // bordes de la pastilla (animados)   // X del cursor suavizada: el dock no copia los micro-temblores de la mano
 
         public void Entrar(float x) { if (!dentro) { rx = x; vrx = 0; } }
-        public bool dentro, arrastrando;
+        public bool dentro, arrastrando, sinTip;
         public AppDock hover, presionado;
         readonly Font fTip, fLetra;
         // Evita el parpadeo de los bordes al escalar imágenes en GDI+
@@ -252,7 +252,7 @@ namespace BarraIOS
                 if (!(arrastrando && a == presionado)) Icono(g, a);
             if (arrastrando && presionado != null) Icono(g, presionado);
 
-            if (hover != null && dentro && !arrastrando)
+            if (hover != null && dentro && !arrastrando && !sinTip)
             {
                 string n = hover.Nombre;
                 float tw = (float)Math.Ceiling(g.MeasureString(n, fTip).Width + 16 * s), th = (float)Math.Round(24 * s);
@@ -663,7 +663,21 @@ namespace BarraIOS
 
             refresco = new System.Windows.Forms.Timer();
             refresco.Interval = 1000;
-            refresco.Tick += delegate { Refrescar(false); SincronizarAnimacion(); Vigilar(); };
+            refresco.Tick += delegate { RevisarPantallaCompleta(); Refrescar(false); SincronizarAnimacion(); Vigilar(); };
+            vistas = new Vistas();
+            vistas.Elegir = delegate (IntPtr h) { OcultarVistas(); Activar(h); };
+            vistas.CerrarVentana = delegate (IntPtr h)
+            {
+                PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = 350;
+                t.Tick += delegate { t.Stop(); t.Dispose(); Refrescar(false); };
+                t.Start();
+            };
+            vistasTimer = new System.Windows.Forms.Timer();
+            vistasTimer.Interval = 40;
+            vistasTimer.Tick += delegate { VigilarVistas(); };
+            vistasTimer.Start();
             vidrioTimer = new System.Windows.Forms.Timer();
             vidrioTimer.Interval = 300;
             vidrioTimer.Tick += delegate { RefrescarVidrio(false); };
@@ -675,7 +689,7 @@ namespace BarraIOS
                 double ahora = reloj.Elapsed.TotalSeconds;
                 float dt = (float)Math.Min(1.0 / 30, Math.Max(0.0005, ahora - ultimoPaso));
                 ultimoPaso = ahora;
-                if (v.dentro && !v.arrastrando && !v.ZonaRaton().Contains(PointToClient(Cursor.Position)))
+                if (v.dentro && !v.arrastrando && !v.ZonaRaton().Contains(PointToClient(Cursor.Position)) && !SobreVistas())
                 { v.dentro = false; v.hover = null; }
                 bool mov = v.Animar(dt);
                 Pintar();
@@ -813,6 +827,8 @@ namespace BarraIOS
         {
             anim.Stop(); RelojFino(false);
             refresco.Stop(); anim.Stop();
+            if (vistasTimer != null) vistasTimer.Stop();
+            if (vistas != null) { try { vistas.Close(); vistas.Dispose(); } catch { } }
             if (hookMin != IntPtr.Zero) { UnhookWinEvent(hookMin); hookMin = IntPtr.Zero; }
             foreach (Minimizacion x in reserva) { try { x.Close(); x.Dispose(); } catch { } }
             if (vidrioTimer != null) vidrioTimer.Stop();
@@ -937,6 +953,17 @@ namespace BarraIOS
                 }
             }
             base.WndProc(ref m);
+        }
+
+        int sinCompleta; // segundos seguidos sin ninguna app a pantalla completa
+        void RevisarPantallaCompleta()
+        {
+            if (!pantallaCompleta) { sinCompleta = 0; return; }
+            if (HayPantallaCompleta()) { sinCompleta = 0; return; }
+            if (++sinCompleta < 2) return; // 2 s de margen: no parpadea al cambiar de ventana
+            sinCompleta = 0;
+            pantallaCompleta = false;
+            Show(); Pintar();
         }
 
         // ---------- Apps fijadas ----------
@@ -1463,6 +1490,7 @@ namespace BarraIOS
             base.OnMouseLeave(e);
             if (v.arrastrando) return;
             if (v.ZonaRaton().Contains(PointToClient(Cursor.Position))) return; // sigue encima: no es una salida real
+            if (SobreVistas()) return; // pasó a las miniaturas de ventanas
             v.dentro = false;
             v.hover = null;
             Animacion();
@@ -1514,18 +1542,92 @@ namespace BarraIOS
             }
         }
 
+        // ---------- Miniaturas de ventanas al pasar el cursor ----------
+        Vistas vistas;
+        System.Windows.Forms.Timer vistasTimer;
+        AppDock vistaCandidata;
+        double vistaDesde, vistaUltimaVez;
+        const double ESPERA_VISTAS = 0.35;   // lo que hay que quedarse sobre el icono para que aparezcan
+        const double GRACIA_VISTAS = 0.30;   // margen al salir (para poder subir el cursor hasta ellas)
+
+        bool SobreVistas()
+        {
+            return vistas != null && vistas.Visible && vistas.Bounds.Contains(Cursor.Position);
+        }
+
+        void MostrarVistas(AppDock a)
+        {
+            float cx = float.IsNaN(a.PL) ? a.DX : (a.PL + a.PR) / 2;
+            float arriba = float.IsNaN(a.PT) ? v.pill.Y : a.PT;
+            Rectangle mon = Screen.FromHandle(Handle).Bounds;
+            vistas.Mostrar(a, vx + (int)Math.Round(cx), vy + (int)Math.Round(arriba - 6 * s), mon);
+            vistaUltimaVez = reloj.Elapsed.TotalSeconds;
+            if (!v.sinTip && vistas.Visible) { v.sinTip = true; Pintar(); }
+        }
+
+        void OcultarVistas()
+        {
+            vistaCandidata = null;
+            if (vistas == null) return;
+            bool estaba = vistas.Visible;
+            vistas.Ocultar();
+            if (v.sinTip) { v.sinTip = false; if (estaba) Animacion(); }
+        }
+
+        void VigilarVistas()
+        {
+            if (vistas == null) return;
+            double ahora = reloj.Elapsed.TotalSeconds;
+            if (!Visible || pantallaCompleta || v.arrastrando || menu.Visible) { if (vistas.Visible) OcultarVistas(); vistaCandidata = null; return; }
+
+            if (SobreVistas())
+            {
+                vistaUltimaVez = ahora;
+                AppDock ap = vistas.App;
+                if (ap == null || ap.Ventanas.Count == 0) OcultarVistas();
+                else if (Vistas.Firma(ap) != vistas.FirmaActual) MostrarVistas(ap); // se abrió o cerró una ventana
+                return;
+            }
+
+            AppDock h = (v.dentro && v.presionado == null) ? v.Buscar(PointToClient(Cursor.Position)) : null;
+            if (h != null && !h.Inicio && h.Ventanas.Count >= 2)
+            {
+                vistaUltimaVez = ahora;
+                if (vistas.Visible)
+                {
+                    if (h != vistas.App || Vistas.Firma(h) != vistas.FirmaActual) MostrarVistas(h);
+                }
+                else
+                {
+                    if (h != vistaCandidata) { vistaCandidata = h; vistaDesde = ahora; }
+                    else if (ahora - vistaDesde >= ESPERA_VISTAS) MostrarVistas(h);
+                }
+                return;
+            }
+            vistaCandidata = null;
+            if (!vistas.Visible) return;
+            if (h != null) { OcultarVistas(); return; } // pasó a otro icono sin varias ventanas
+            if (ahora - vistaUltimaVez > GRACIA_VISTAS)
+            {
+                OcultarVistas();
+                if (v.dentro && !v.ZonaRaton().Contains(PointToClient(Cursor.Position))) { v.dentro = false; v.hover = null; Animacion(); }
+            }
+        }
+
         void Clic(AppDock a)
         {
             a.VEscala -= 2.5f; // pequeño rebote
             if (a.Inicio) { Teclas.Tecla(0x5B); return; } // tecla Windows: abre el menú Inicio
             if (a.Ventanas.Count == 0) { Lanzar(a); return; }
 
-            IntPtr fg = GetForegroundWindow();
-            if (a.Ventanas.Contains(fg))
+            if (a.Ventanas.Count > 1)
             {
-                if (a.Ventanas.Count > 1) Activar(a.Ventanas[a.Ventanas.Count - 1]); // pasa a la siguiente ventana
-                else ShowWindow(fg, 6); // minimizar
+                // Varias ventanas: se muestran las miniaturas para elegir cuál abrir (como en Windows)
+                if (!(vistas.Visible && vistas.App == a)) MostrarVistas(a);
+                return;
             }
+            IntPtr fg = GetForegroundWindow();
+            if (a.Ventanas.Contains(fg)) ShowWindow(fg, 6); // minimizar
             else Activar(a.Ventanas[0]);
         }
 
@@ -1570,6 +1672,7 @@ namespace BarraIOS
 
         void MostrarMenu(AppDock a, Point p)
         {
+            OcultarVistas();
             menu.Items.Clear();
             if (a != null && !a.Inicio)
             {
@@ -1907,6 +2010,29 @@ namespace BarraIOS
 
         // La capa de "Recortes" (Win+Shift+S, Impr Pant) ocupa toda la pantalla, pero no es un juego ni un video:
         // el dock y el notch se quedan en su sitio (y salen en la captura)
+        // ¿Sigue habiendo de verdad una app a pantalla completa? Windows a veces no avisa cuando
+        // se cierra (p. ej. el proyector de OBS), y el dock y el notch se quedaban escondidos para siempre
+        [DllImport("user32.dll", EntryPoint = "GetWindowRect")] static extern bool RectVentana(IntPtr h, out RECT r);
+        public static bool HayPantallaCompleta()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || !IsWindowVisible(fg) || IsIconic(fg)) return false;
+                StringBuilder cl = new StringBuilder(64);
+                GetClassName(fg, cl, 64);
+                string k = cl.ToString();
+                if (k == "Progman" || k == "WorkerW" || k == "Shell_TrayWnd" || k == "Shell_SecondaryTrayWnd") return false; // escritorio / barra
+                uint pid; GetWindowThreadProcessId(fg, out pid);
+                if (pid == (uint)Process.GetCurrentProcess().Id) return false;
+                RECT r;
+                if (!RectVentana(fg, out r)) return false;
+                Rectangle mon = Screen.FromHandle(fg).Bounds;
+                return r.left <= mon.Left && r.top <= mon.Top && r.right >= mon.Right && r.bottom >= mon.Bottom;
+            }
+            catch { return true; } // ante la duda no se cambia nada
+        }
+
         public static bool EsCaptura()
         {
             string[] capturas = { "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe" };
@@ -2284,6 +2410,280 @@ namespace BarraIOS
     //  manteniendo su forma, viaja frenando hacia el botón y se desvanece),
     //  pero dirigida al icono del dock. Usa la miniatura en vivo de Windows (DWM).
     // =====================================================================
+    // =====================================================================
+    //  Miniaturas de las ventanas de una app (como al pasar el cursor por
+    //  la barra de Windows): vista en vivo de cada ventana para elegir cuál abrir
+    // =====================================================================
+    class Vistas : Form
+    {
+        [DllImport("dwmapi.dll")] static extern int DwmRegisterThumbnail(IntPtr destino, IntPtr origen, out IntPtr thumb);
+        [DllImport("dwmapi.dll")] static extern int DwmUnregisterThumbnail(IntPtr thumb);
+        [DllImport("dwmapi.dll")] static extern int DwmUpdateThumbnailProperties(IntPtr thumb, ref PROPS p);
+        [DllImport("dwmapi.dll")] static extern int DwmQueryThumbnailSourceSize(IntPtr thumb, out TAM t);
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECTD r, int size);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECTD r);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr despues, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+
+        [StructLayout(LayoutKind.Sequential)] struct RECTD { public int l, t, r, b; }
+        [StructLayout(LayoutKind.Sequential)] struct TAM { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct PROPS
+        {
+            public int flags;
+            public RECTD destino, origen;
+            public byte opacidad;
+            [MarshalAs(UnmanagedType.Bool)] public bool visible;
+            [MarshalAs(UnmanagedType.Bool)] public bool soloCliente;
+        }
+
+        class Tarjeta
+        {
+            public IntPtr Ventana, Thumb;
+            public string Titulo = "";
+            public Rectangle Caja, Mini, Cerrar;
+            public bool SinVista; // minimizada sin imagen: se dibuja el icono de la app
+        }
+
+        readonly List<Tarjeta> tarjetas = new List<Tarjeta>();
+        Bitmap icono;
+        float s = 1;
+        int sobre = -1;
+        bool sobreCerrar;
+        Font fTitulo, fGlifo;
+        public AppDock App { get; private set; }
+        public Action<IntPtr> Elegir, CerrarVentana;
+
+        static readonly Color Fondo = Color.FromArgb(40, 40, 40);
+        static readonly Color Hover = Color.FromArgb(58, 58, 58);
+        static readonly Color Borde = Color.FromArgb(70, 70, 70);
+
+        public Vistas()
+        {
+            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
+            BackColor = Fondo;
+            DoubleBuffered = true;
+            Bounds = new Rectangle(-32000, -32000, 10, 10);
+            IntPtr h = Handle;
+            int v = 2; // esquinas redondeadas de Windows 11
+            try { DwmSetWindowAttribute(h, 33, ref v, 4); } catch { }
+            int c = 0x00464646; // borde gris oscuro (COLORREF)
+            try { DwmSetWindowAttribute(h, 34, ref c, 4); } catch { }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x08000000 | 0x8; return cp; } // TOOLWINDOW | NOACTIVATE | TOPMOST
+        }
+
+        static Font Fuente(string[] nombres, float px, FontStyle st)
+        {
+            foreach (string n in nombres)
+                try { using (FontFamily f = new FontFamily(n)) return new Font(f, px, st, GraphicsUnit.Pixel); } catch { }
+            return new Font(FontFamily.GenericSansSerif, px, st, GraphicsUnit.Pixel);
+        }
+
+        // Firma de la lista de ventanas: si cambia, hay que rearmar el panel
+        public static string Firma(AppDock a)
+        {
+            StringBuilder f = new StringBuilder();
+            foreach (IntPtr h in a.Ventanas) f.Append(h.ToInt64()).Append(',');
+            return f.ToString();
+        }
+        public string FirmaActual = "";
+
+        // centroX = centro del icono; baseY = borde inferior del panel (en pantalla)
+        public void Mostrar(AppDock a, int centroX, int baseY, Rectangle monitor)
+        {
+            Soltar();
+            App = a;
+            FirmaActual = Firma(a);
+            icono = a.Icono;
+            s = E.S;
+            if (fTitulo == null)
+            {
+                fTitulo = Fuente(new string[] { "Segoe UI" }, 12 * s, FontStyle.Regular);
+                fGlifo = Fuente(new string[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 10 * s, FontStyle.Regular);
+            }
+            List<IntPtr> lista = new List<IntPtr>();
+            foreach (IntPtr h in a.Ventanas) if (IsWindow(h)) lista.Add(h);
+            if (lista.Count == 0) { Ocultar(); return; }
+
+            int pad = (int)Math.Round(6 * s), sep = (int)Math.Round(4 * s), interior = (int)Math.Round(8 * s);
+            int cab = (int)Math.Round(30 * s);
+            float maxW = 208 * s, maxH = 120 * s;
+            // Si no entran todas en el monitor, se achican
+            float disponible = monitor.Width - 24 * s - 2 * pad;
+            float porTarjeta = (disponible - sep * (lista.Count - 1)) / lista.Count - 2 * interior;
+            if (porTarjeta < maxW) { float k = Math.Max(0.45f, porTarjeta / maxW); maxW *= k; maxH *= k; }
+            int cw = (int)Math.Round(maxW) + 2 * interior, chh = cab + (int)Math.Round(maxH) + interior;
+
+            int x = pad;
+            foreach (IntPtr h in lista)
+            {
+                Tarjeta t = new Tarjeta();
+                t.Ventana = h;
+                StringBuilder sb = new StringBuilder(256);
+                GetWindowText(h, sb, 256);
+                t.Titulo = sb.Length > 0 ? sb.ToString() : a.Nombre;
+                t.Caja = new Rectangle(x, pad, cw, chh);
+                int cb = (int)Math.Round(24 * s);
+                t.Cerrar = new Rectangle(t.Caja.Right - interior / 2 - cb, t.Caja.Y + (cab - cb) / 2, cb, cb);
+                Rectangle zona = new Rectangle(x + interior, pad + cab, cw - 2 * interior, (int)Math.Round(maxH));
+                t.Mini = zona;
+
+                IntPtr th;
+                if (DwmRegisterThumbnail(Handle, h, out th) == 0)
+                {
+                    TAM tam;
+                    RECTD rec = new RECTD();
+                    bool ok = DwmQueryThumbnailSourceSize(th, out tam) == 0 && tam.cx > 120 && tam.cy > 80;
+                    if (ok)
+                    {
+                        // Recorta los bordes invisibles de la ventana (los 7-8 px que Windows deja alrededor)
+                        RECTD wr, fr;
+                        if (!IsIconic(h) && GetWindowRect(h, out wr) && DwmGetWindowAttribute(h, 9, out fr, 16) == 0 &&
+                            wr.r - wr.l == tam.cx && wr.b - wr.t == tam.cy)
+                        {
+                            rec.l = fr.l - wr.l; rec.t = fr.t - wr.t;
+                            rec.r = tam.cx - (wr.r - fr.r); rec.b = tam.cy - (wr.b - fr.b);
+                        }
+                        else
+                        {
+                            int b = GetSystemMetrics(32) + GetSystemMetrics(92);
+                            rec.l = b; rec.t = 0; rec.r = tam.cx - b; rec.b = tam.cy - b;
+                        }
+                        if (rec.r - rec.l < 40 || rec.b - rec.t < 40) { rec.l = 0; rec.t = 0; rec.r = tam.cx; rec.b = tam.cy; }
+                        float sw = rec.r - rec.l, sh = rec.b - rec.t;
+                        float k = Math.Min(zona.Width / sw, zona.Height / sh);
+                        int w = Math.Max(1, (int)Math.Round(sw * k)), hh = Math.Max(1, (int)Math.Round(sh * k));
+                        t.Mini = new Rectangle(zona.X + (zona.Width - w) / 2, zona.Y + (zona.Height - hh) / 2, w, hh);
+                        PROPS p = new PROPS();
+                        p.flags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10;
+                        p.destino.l = t.Mini.Left; p.destino.t = t.Mini.Top; p.destino.r = t.Mini.Right; p.destino.b = t.Mini.Bottom;
+                        p.origen = rec;
+                        p.opacidad = 255; p.visible = true; p.soloCliente = false;
+                        DwmUpdateThumbnailProperties(th, ref p);
+                        t.Thumb = th;
+                    }
+                    else { DwmUnregisterThumbnail(th); t.SinVista = true; }
+                }
+                else t.SinVista = true;
+                tarjetas.Add(t);
+                x += cw + sep;
+            }
+
+            int ancho = x - sep + pad, alto = chh + 2 * pad;
+            int px = centroX - ancho / 2;
+            px = Math.Max(monitor.Left + 8, Math.Min(monitor.Right - ancho - 8, px));
+            int py = Math.Max(monitor.Top + 8, baseY - alto);
+            sobre = -1; sobreCerrar = false;
+            Bounds = new Rectangle(px, py, ancho, alto);
+            if (!Visible) Show();
+            SetWindowPos(Handle, new IntPtr(-1), px, py, ancho, alto, 0x0010 | 0x0040); // encima de todo, sin activar
+            Invalidate();
+        }
+
+        void Soltar()
+        {
+            foreach (Tarjeta t in tarjetas) if (t.Thumb != IntPtr.Zero) DwmUnregisterThumbnail(t.Thumb);
+            tarjetas.Clear();
+        }
+
+        public void Ocultar()
+        {
+            Soltar();
+            App = null;
+            FirmaActual = "";
+            if (Visible) Hide();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.Clear(Fondo);
+            int interior = (int)Math.Round(8 * s), cab = (int)Math.Round(30 * s), isz = (int)Math.Round(16 * s);
+            try { Dibujar(g); } catch { } // un icono recién reemplazado no debe tumbar el panel
+        }
+
+        void Dibujar(Graphics g)
+        {
+            int interior = (int)Math.Round(8 * s), cab = (int)Math.Round(30 * s), isz = (int)Math.Round(16 * s);
+            for (int i = 0; i < tarjetas.Count; i++)
+            {
+                Tarjeta t = tarjetas[i];
+                if (i == sobre) D.Llenar(g, Hover, t.Caja, 6 * s);
+                int ix = t.Caja.X + interior;
+                if (icono != null) g.DrawImage(icono, new Rectangle(ix, t.Caja.Y + (cab - isz) / 2, isz, isz));
+                int tx = ix + isz + (int)Math.Round(8 * s);
+                int tr = (i == sobre ? t.Cerrar.Left : t.Caja.Right - interior) - (int)Math.Round(4 * s);
+                RectangleF zt = new RectangleF(tx, t.Caja.Y, Math.Max(1, tr - tx), cab);
+                using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+                using (SolidBrush b = new SolidBrush(Color.White))
+                {
+                    sf.Trimming = StringTrimming.EllipsisCharacter;
+                    sf.LineAlignment = StringAlignment.Center;
+                    g.DrawString(t.Titulo, fTitulo, b, zt, sf);
+                }
+                if (i == sobre)
+                {
+                    if (sobreCerrar) D.Llenar(g, Color.FromArgb(196, 43, 28), t.Cerrar, 4 * s);
+                    using (StringFormat sf = new StringFormat())
+                    using (SolidBrush b = new SolidBrush(Color.White))
+                    {
+                        sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                        g.DrawString("", fGlifo, b, t.Cerrar, sf);
+                    }
+                }
+                if (t.SinVista)
+                {
+                    // Sin imagen de la ventana (p. ej. minimizada): icono grande centrado
+                    Rectangle z = t.Mini;
+                    D.Llenar(g, Color.FromArgb(30, 30, 30), z, 4 * s);
+                    int g2 = (int)Math.Round(Math.Min(z.Width, z.Height) * 0.45f);
+                    if (icono != null) g.DrawImage(icono, new Rectangle(z.X + (z.Width - g2) / 2, z.Y + (z.Height - g2) / 2, g2, g2));
+                }
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int n = -1; bool c = false;
+            for (int i = 0; i < tarjetas.Count; i++)
+                if (tarjetas[i].Caja.Contains(e.Location)) { n = i; c = tarjetas[i].Cerrar.Contains(e.Location); break; }
+            if (n != sobre || c != sobreCerrar) { sobre = n; sobreCerrar = c; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (sobre != -1) { sobre = -1; sobreCerrar = false; Invalidate(); }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            int n = -1;
+            for (int i = 0; i < tarjetas.Count; i++) if (tarjetas[i].Caja.Contains(e.Location)) { n = i; break; }
+            if (n < 0) return;
+            Tarjeta t = tarjetas[n];
+            bool cerrar = e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && t.Cerrar.Contains(e.Location));
+            if (cerrar) { if (CerrarVentana != null) CerrarVentana(t.Ventana); }
+            else if (e.Button == MouseButtons.Left && Elegir != null) Elegir(t.Ventana);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e) { Soltar(); base.OnFormClosing(e); }
+    }
+
     class Minimizacion : Form
     {
         [DllImport("dwmapi.dll")] static extern int DwmRegisterThumbnail(IntPtr destino, IntPtr origen, out IntPtr thumb);

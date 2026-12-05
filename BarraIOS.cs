@@ -3006,11 +3006,26 @@ namespace BarraIOS
         }
 
         // Visualizador, volumen y avisos
-        DateTime ultimoEncima = DateTime.MinValue;
+        DateTime ultimoEncima = DateTime.MinValue, ultimaRevisionCompleta = DateTime.MinValue;
+        int sinCompleta;
 
         void Rapido(object sender, EventArgs e)
         {
             ticksRapidos++;
+            // Si Windows no avisó que terminó la pantalla completa (p. ej. al cerrar OBS), el notch vuelve solo
+            if (pantallaCompleta && (DateTime.Now - ultimaRevisionCompleta).TotalMilliseconds >= 1000)
+            {
+                ultimaRevisionCompleta = DateTime.Now;
+                if (BarraIOS.Dock.HayPantallaCompleta()) sinCompleta = 0;
+                else if (++sinCompleta >= 2)
+                {
+                    sinCompleta = 0;
+                    pantallaCompleta = false;
+                    TopMost = true;
+                    isla.MostrarCompacta();
+                    isla.SiempreEncima();
+                }
+            }
             // El notch siempre por encima de todo (salvo con un menú abierto, para no taparlo)
             if (E.Notch && !pantallaCompleta && !menu.Visible && !isla.MenuAbierto && (DateTime.Now - ultimoEncima).TotalMilliseconds >= 250)
             {
