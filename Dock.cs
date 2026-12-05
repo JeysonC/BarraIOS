@@ -361,6 +361,7 @@ namespace BarraIOS
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll", EntryPoint = "IsWindow")] static extern bool ExisteVentana(IntPtr h);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int idx);
@@ -668,10 +669,21 @@ namespace BarraIOS
             vistas.Elegir = delegate (IntPtr h) { OcultarVistas(); Activar(h); };
             vistas.CerrarVentana = delegate (IntPtr h)
             {
+                Vistas.Cerrando(h);
                 PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+                // La miniatura se quita al instante, como en Windows
+                AppDock ap = vistas.App;
+                if (ap == null || Vistas.Abiertas(ap) == 0) OcultarVistas();
+                else MostrarVistas(ap);
+                // y el punto del dock se actualiza en cuanto la ventana termina de cerrarse
+                int vueltas = 0;
                 System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-                t.Interval = 350;
-                t.Tick += delegate { t.Stop(); t.Dispose(); Refrescar(false); };
+                t.Interval = 120;
+                t.Tick += delegate
+                {
+                    vueltas++;
+                    if (!ExisteVentana(h) || vueltas >= 25) { t.Stop(); t.Dispose(); Refrescar(false); Animacion(); }
+                };
                 t.Start();
             };
             vistasTimer = new System.Windows.Forms.Timer();
@@ -1584,13 +1596,13 @@ namespace BarraIOS
             {
                 vistaUltimaVez = ahora;
                 AppDock ap = vistas.App;
-                if (ap == null || ap.Ventanas.Count == 0) OcultarVistas();
+                if (ap == null || Vistas.Abiertas(ap) == 0) OcultarVistas();
                 else if (Vistas.Firma(ap) != vistas.FirmaActual) MostrarVistas(ap); // se abrió o cerró una ventana
                 return;
             }
 
             AppDock h = (v.dentro && v.presionado == null) ? v.Buscar(PointToClient(Cursor.Position)) : null;
-            if (h != null && !h.Inicio && h.Ventanas.Count >= 1)
+            if (h != null && !h.Inicio && Vistas.Abiertas(h) >= 1)
             {
                 vistaUltimaVez = ahora;
                 if (vistas.Visible)
@@ -2490,10 +2502,28 @@ namespace BarraIOS
         }
 
         // Firma de la lista de ventanas: si cambia, hay que rearmar el panel
+        // Ventanas que se acaban de cerrar con la X: desaparecen del panel al instante,
+        // sin esperar a que Windows termine de cerrarlas (si no se cierran, vuelven a salir)
+        static readonly Dictionary<IntPtr, DateTime> cerrando = new Dictionary<IntPtr, DateTime>();
+        public static void Cerrando(IntPtr h) { cerrando[h] = DateTime.Now; }
+        static bool Oculta(IntPtr h)
+        {
+            DateTime t;
+            if (!cerrando.TryGetValue(h, out t)) return false;
+            if ((DateTime.Now - t).TotalSeconds < 3 && IsWindow(h)) return true;
+            if (!IsWindow(h) || (DateTime.Now - t).TotalSeconds >= 3) cerrando.Remove(h);
+            return !IsWindow(h);
+        }
+        public static int Abiertas(AppDock a)
+        {
+            int n = 0;
+            foreach (IntPtr h in a.Ventanas) if (!Oculta(h)) n++;
+            return n;
+        }
         public static string Firma(AppDock a)
         {
             StringBuilder f = new StringBuilder();
-            foreach (IntPtr h in a.Ventanas) f.Append(h.ToInt64()).Append(',');
+            foreach (IntPtr h in a.Ventanas) if (!Oculta(h)) f.Append(h.ToInt64()).Append(',');
             return f.ToString();
         }
         public string FirmaActual = "";
@@ -2512,7 +2542,7 @@ namespace BarraIOS
                 fGlifo = Fuente(new string[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 10 * s, FontStyle.Regular);
             }
             List<IntPtr> lista = new List<IntPtr>();
-            foreach (IntPtr h in a.Ventanas) if (IsWindow(h)) lista.Add(h);
+            foreach (IntPtr h in a.Ventanas) if (IsWindow(h) && !Oculta(h)) lista.Add(h);
             if (lista.Count == 0) { Ocultar(); return; }
 
             int pad = 0, sep = (int)Math.Round(2 * s), interior = (int)Math.Round(10 * s); // sin margen: al señalar se pinta la tarjeta completa
