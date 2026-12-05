@@ -3242,6 +3242,7 @@ namespace BarraIOS
                 BarraIOS.Dock.Invisible(true);
                 BarraIOS.Dock.Revelar(true);
             }
+            PrepararPanelIconos(donde);
             Teclas.Win(0x42);
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
             t.Interval = 250;
@@ -3249,7 +3250,6 @@ namespace BarraIOS
             {
                 t.Stop(); t.Dispose();
                 Teclas.Tecla(0x0D);
-                MoverPanelIconos(donde);
                 if (escondida) EsconderAlCerrarBandeja();
             };
             t.Start();
@@ -3263,27 +3263,100 @@ namespace BarraIOS
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr despues, int x, int y, int cx, int cy, uint flags);
         [StructLayout(LayoutKind.Sequential)] struct RECTV { public int l, t, r, b; }
 
-        // Lleva el panel de iconos ocultos de Windows justo debajo del notch, donde se hizo clic
-        void MoverPanelIconos(Point donde)
+        // ---------- Panel de iconos ocultos debajo del notch, sin destello ----------
+        delegate void EventoVentana(IntPtr hook, uint ev, IntPtr hwnd, int idObj, int idHijo, uint hilo, uint tiempo);
+        [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, EventoVentana cb, uint pid, uint tid, uint flags);
+        [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr h);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLong")] static extern int LeerEstiloV(IntPtr h, int idx);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLong")] static extern int PonerEstiloV(IntPtr h, int idx, int val);
+        [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h, int key, byte alfa, int flags);
+        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+
+        EventoVentana cbPanel;
+        IntPtr hookPanel;
+        Point destinoPanel;
+        bool panelColocado;
+        readonly List<IntPtr> panelesOcultos = new List<IntPtr>();
+
+        static bool EsPanelIconos(IntPtr h)
         {
-            int intentos = 0;
-            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-            t.Interval = 40;
-            t.Tick += delegate
+            StringBuilder sb = new StringBuilder(64);
+            GetClassName(h, sb, sb.Capacity);
+            string c = sb.ToString();
+            return c == "TopLevelWindowForOverflowXamlIsland" || c == "NotifyIconOverflowWindow";
+        }
+
+        void Transparente(IntPtr h, bool invisible)
+        {
+            try
             {
-                if (++intentos > 25) { t.Stop(); t.Dispose(); return; }
-                IntPtr h = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
-                if (h == IntPtr.Zero) h = FindWindow("NotifyIconOverflowWindow", null);
-                RECTV r;
-                if (h == IntPtr.Zero || !GetWindowRect(h, out r) || r.r - r.l < 20) return;
-                t.Stop(); t.Dispose();
-                int w = r.r - r.l;
-                Rectangle pant = Screen.FromPoint(donde).WorkingArea;
-                int x = Math.Max(pant.Left + 8, Math.Min(pant.Right - w - 8, donde.X - w / 2));
-                int y = IslaPantalla.Bottom + (int)(10 * s);
-                SetWindowPos(h, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010); // mover, sin cambiar tamaño ni activar
-            };
-            t.Start();
+                int ex = LeerEstiloV(h, -20);
+                if (invisible)
+                {
+                    PonerEstiloV(h, -20, ex | 0x80000);
+                    SetLayeredWindowAttributes(h, 0, 0, 0x2);
+                    if (!panelesOcultos.Contains(h)) panelesOcultos.Add(h);
+                }
+                else if ((ex & 0x80000) != 0)
+                {
+                    SetLayeredWindowAttributes(h, 0, 255, 0x2);
+                    PonerEstiloV(h, -20, ex & ~0x80000);
+                    panelesOcultos.Remove(h);
+                }
+            }
+            catch { }
+        }
+
+        // Antes de abrirlo: el panel (si ya existe) se vuelve invisible, y se escucha a Windows
+        // para colocarlo debajo del notch en el mismo instante en que aparece
+        void PrepararPanelIconos(Point donde)
+        {
+            destinoPanel = donde;
+            panelColocado = false;
+            foreach (string cls in new string[] { "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow" })
+            {
+                IntPtr h = FindWindow(cls, null);
+                if (h != IntPtr.Zero) Transparente(h, true);
+            }
+            if (hookPanel != IntPtr.Zero) UnhookWinEvent(hookPanel);
+            uint pid = 0;
+            IntPtr tray = FindWindow("Shell_TrayWnd", null);
+            if (tray != IntPtr.Zero) GetWindowThreadProcessId(tray, out pid);
+            cbPanel = AlMoverPanel;
+            hookPanel = SetWinEventHook(0x8002, 0x800B, IntPtr.Zero, cbPanel, pid, 0, 0x0002); // mostrar … cambio de posición (Explorador)
+
+            // Pase lo que pase, a los 2 s se deja de escuchar y el panel vuelve a ser visible
+            System.Windows.Forms.Timer fin = new System.Windows.Forms.Timer();
+            fin.Interval = 2000;
+            fin.Tick += delegate { fin.Stop(); fin.Dispose(); TerminarPanel(); };
+            fin.Start();
+        }
+
+        void AlMoverPanel(IntPtr hook, uint ev, IntPtr hwnd, int idObj, int idHijo, uint hilo, uint tiempo)
+        {
+            if (idObj != 0 || hwnd == IntPtr.Zero || (ev != 0x8002 && ev != 0x800B) || !EsPanelIconos(hwnd)) return;
+            RECTV r;
+            if (!GetWindowRect(hwnd, out r) || r.r - r.l < 20) return;
+            if (!panelColocado) Transparente(hwnd, true); // por si se creó recién: invisible hasta estar en su sitio
+            int w = r.r - r.l;
+            Rectangle pant = Screen.FromPoint(destinoPanel).WorkingArea;
+            int x = Math.Max(pant.Left + 8, Math.Min(pant.Right - w - 8, destinoPanel.X - w / 2));
+            int y = IslaPantalla.Bottom + (int)(10 * s);
+            if (r.l != x || r.t != y) SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);
+            if (!panelColocado)
+            {
+                panelColocado = true;
+                // Ya está en su sitio: se hace visible en el siguiente cuadro
+                IntPtr h = hwnd;
+                BeginInvoke((MethodInvoker)delegate { try { DwmFlush(); } catch { } Transparente(h, false); });
+            }
+        }
+
+        void TerminarPanel()
+        {
+            if (hookPanel != IntPtr.Zero) { UnhookWinEvent(hookPanel); hookPanel = IntPtr.Zero; }
+            foreach (IntPtr h in panelesOcultos.ToArray()) Transparente(h, false); // nunca se queda invisible
         }
 
         // Cuando se cierra el panel de iconos ocultos, la barra de Windows vuelve a esconderse
