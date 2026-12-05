@@ -1590,7 +1590,7 @@ namespace BarraIOS
             }
 
             AppDock h = (v.dentro && v.presionado == null) ? v.Buscar(PointToClient(Cursor.Position)) : null;
-            if (h != null && !h.Inicio && h.Ventanas.Count >= 2)
+            if (h != null && !h.Inicio && h.Ventanas.Count >= 1)
             {
                 vistaUltimaVez = ahora;
                 if (vistas.Visible)
@@ -1606,7 +1606,7 @@ namespace BarraIOS
             }
             vistaCandidata = null;
             if (!vistas.Visible) return;
-            if (h != null) { OcultarVistas(); return; } // pasó a otro icono sin varias ventanas
+            if (h != null) { OcultarVistas(); return; } // pasó a un icono sin ventanas abiertas
             if (ahora - vistaUltimaVez > GRACIA_VISTAS)
             {
                 OcultarVistas();
@@ -1626,6 +1626,7 @@ namespace BarraIOS
                 if (!(vistas.Visible && vistas.App == a)) MostrarVistas(a);
                 return;
             }
+            OcultarVistas(); // con una sola ventana el clic la abre o la minimiza directamente
             IntPtr fg = GetForegroundWindow();
             if (a.Ventanas.Contains(fg)) ShowWindow(fg, 6); // minimizar
             else Activar(a.Ventanas[0]);
@@ -2459,7 +2460,7 @@ namespace BarraIOS
         public Action<IntPtr> Elegir, CerrarVentana;
 
         static readonly Color Fondo = Color.FromArgb(40, 40, 40);
-        static readonly Color Hover = Color.FromArgb(58, 58, 58);
+        static readonly Color Hover = Color.FromArgb(62, 62, 62);
         static readonly Color Borde = Color.FromArgb(70, 70, 70);
 
         public Vistas()
@@ -2514,7 +2515,7 @@ namespace BarraIOS
             foreach (IntPtr h in a.Ventanas) if (IsWindow(h)) lista.Add(h);
             if (lista.Count == 0) { Ocultar(); return; }
 
-            int pad = (int)Math.Round(6 * s), sep = (int)Math.Round(4 * s), interior = (int)Math.Round(8 * s);
+            int pad = 0, sep = (int)Math.Round(2 * s), interior = (int)Math.Round(10 * s); // sin margen: al señalar se pinta la tarjeta completa
             int cab = (int)Math.Round(30 * s);
             float maxW = 208 * s, maxH = 120 * s;
             // Si no entran todas en el monitor, se achican
@@ -2610,17 +2611,17 @@ namespace BarraIOS
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.Clear(Fondo);
-            int interior = (int)Math.Round(8 * s), cab = (int)Math.Round(30 * s), isz = (int)Math.Round(16 * s);
+            int interior = (int)Math.Round(10 * s), cab = (int)Math.Round(30 * s), isz = (int)Math.Round(16 * s);
             try { Dibujar(g); } catch { } // un icono recién reemplazado no debe tumbar el panel
         }
 
         void Dibujar(Graphics g)
         {
-            int interior = (int)Math.Round(8 * s), cab = (int)Math.Round(30 * s), isz = (int)Math.Round(16 * s);
+            int interior = (int)Math.Round(10 * s), cab = (int)Math.Round(30 * s), isz = (int)Math.Round(16 * s);
             for (int i = 0; i < tarjetas.Count; i++)
             {
                 Tarjeta t = tarjetas[i];
-                if (i == sobre) D.Llenar(g, Hover, t.Caja, 6 * s);
+                if (i == sobre) D.Llenar(g, Hover, t.Caja, 8 * s); // mismo radio que las esquinas de la ventana
                 int ix = t.Caja.X + interior;
                 if (icono != null) g.DrawImage(icono, new Rectangle(ix, t.Caja.Y + (cab - isz) / 2, isz, isz));
                 int tx = ix + isz + (int)Math.Round(8 * s);
