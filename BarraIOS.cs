@@ -1753,7 +1753,7 @@ namespace BarraIOS
                 int n = Math.Max(1, Planos.Lista(6).Count);
                 return (arriba + 104 + 12 + 34 + n * 34 + 10 + 18) * s;
             }
-            if (Pestana == 2) return (arriba + 56 + 10 + 56 + 16 + 46 + 18 + 30 + 18) * s;
+            if (Pestana == 2) return (arriba + 56 + 10 + 56 + 16 + 46 + 18 + 30 + (Brillo.Soportado ? 40 : 0) + 18) * s;
             return (arriba + 64 + 12 + 22 + 34 + 10 + 30 + 10 + (Brillo.Soportado ? 40 : 0) + 4 + 150 + 18) * s;
         }
 
@@ -1837,6 +1837,8 @@ namespace BarraIOS
 
             // Volumen: el mismo control que en Inicio (clic silencia, arrastrar, clic derecho = menú de sonido)
             sVol = Deslizador(g, x0, y, cw, true);
+            // Brillo: solo si el equipo lo permite (laptops y monitores con DDC/CI); si no, no aparece
+            if (Brillo.Soportado) sBri = Deslizador(g, x0, y + 40 * s, cw, false);
         }
 
         void Tarjeta(Graphics g, RectangleF r, string glifo, Color color, bool activo, string titulo, string sub)

@@ -82,7 +82,7 @@ El notch se transforma con una animación fluida en un panel con tres pestañas.
 - **Modo oscuro:** activa o desactiva el tema oscuro de Windows al instante.
 - **Auto-ocultar:** el notch se esconde hacia arriba cuando no lo usas y aparece al llevar el ratón al borde de arriba.
 - **Botones:** recorte de pantalla, archivos, calculadora, notificaciones, configuración y bloquear la PC.
-- **Volumen**, igual que en Inicio.
+- **Volumen**, igual que en Inicio, y **brillo** en laptops y monitores compatibles.
 
 **Trabajo**
 - **Cronómetro por proyecto:** crea o elige un proyecto, inicia, pausa y termina sesiones. Muestra cuánto llevas hoy y esta semana.
