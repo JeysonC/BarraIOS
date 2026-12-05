@@ -2814,7 +2814,19 @@ namespace BarraIOS
         System.Windows.Forms.Timer encima;
         ToolStripMenuItem[] itemsEstilo;
         ToolStripMenuItem itemSeg, itemInicio;
-        const string VERSION = "4 dic 2026 · 19:50";
+        // ===== VERSIÓN: cambia este número cuando publiques una versión nueva =====
+        public const string VERSION = "1.0";
+
+        // Fecha de compilación: se toma sola del archivo BarraIOS.exe (cambia cada vez que usas COMPILAR.bat)
+        static string Compilado()
+        {
+            try
+            {
+                DateTime f = File.GetLastWriteTime(Application.ExecutablePath);
+                return f.ToString("d MMM yyyy · HH:mm", new System.Globalization.CultureInfo("es-PE")).Replace(".", "");
+            }
+            catch { return ""; }
+        }
 
         public Barra()
         {
@@ -3537,7 +3549,8 @@ namespace BarraIOS
             menu.Items.Add(salir);
 
             // Versión (para saber qué compilación está corriendo)
-            ToolStripMenuItem version = new ToolStripMenuItem("BarraIOS · " + VERSION);
+            string comp = Compilado();
+            ToolStripMenuItem version = new ToolStripMenuItem("BarraIOS v" + VERSION + (comp.Length > 0 ? " · " + comp : ""));
             version.Enabled = false;
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(version);
