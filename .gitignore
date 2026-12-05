@@ -1,0 +1,7 @@
+# Programa compilado: cada persona lo genera con COMPILAR.bat
+*.exe
+*.pdb
+
+# Archivos de Windows
+Thumbs.db
+desktop.ini
