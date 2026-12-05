@@ -342,7 +342,9 @@ namespace BarraIOS
         static Type tMgr, tSes, tProps, tPlay, tTime, tRef, tStreamCT;
         static object mgr;
         static string clave;
-        static int reintentoPortada;
+        static int lecturas;       // lecturas de la canción actual
+        static long huellaPortada;  // para saber si la portada cambió
+        static bool portadaReal;    // ya hay una portada de verdad (no el logo del navegador)
 
         public static void Iniciar()
         {
@@ -449,13 +451,19 @@ namespace BarraIOS
 
             bool nueva = k != clave;
             Bitmap portada = null;
-            if (nueva) { clave = k; reintentoPortada = 6; }
-            if (reintentoPortada > 0)
-            {
-                reintentoPortada--;
+            if (nueva) { clave = k; lecturas = 0; huellaPortada = 0; portadaReal = false; }
+            // Los navegadores (Brave, Chrome, Edge) mandan primero su propio logo y la portada real
+            // llega después: se sigue revisando (seguido al principio, luego cada ~5 s) y se cambia si es otra
+            lecturas++;
+            if (lecturas <= 20 || lecturas % 7 == 0)
                 try { portada = LeerPortada(P(tProps, props, "Thumbnail")); } catch { }
-                if (portada != null) reintentoPortada = 0;
-            }
+            // El logo del navegador (fondo transparente) nunca reemplaza a una portada real
+            if (portada != null && EsLogo(portada) && portadaReal) { portada.Dispose(); portada = null; }
+            if (portada != null && !EsLogo(portada)) portadaReal = true;
+            long huella = portada != null ? Huella(portada) : 0;
+            bool distinta = portada != null && huella != huellaPortada;
+            if (portada != null && !distinta) { portada.Dispose(); portada = null; } // la misma de antes: no se toca
+            if (distinta) huellaPortada = huella;
 
             lock (E.L)
             {
@@ -476,6 +484,29 @@ namespace BarraIOS
                     E.Color = ColorDe(portada);
                 }
             }
+        }
+
+        // Un logo de app (como el de Brave) tiene fondo transparente; una portada real no
+        static bool EsLogo(Bitmap b)
+        {
+            int transparentes = 0;
+            for (int y = 0; y < 8; y++)
+                for (int x = 0; x < 8; x++)
+                    if (b.GetPixel(b.Width * (2 * x + 1) / 16, b.Height * (2 * y + 1) / 16).A < 200) transparentes++;
+            return transparentes >= 6;
+        }
+
+        // Huella simple de la imagen (8×8 puntos) para detectar si la portada cambió
+        static long Huella(Bitmap b)
+        {
+            long h = 17;
+            for (int y = 0; y < 8; y++)
+                for (int x = 0; x < 8; x++)
+                {
+                    Color c = b.GetPixel(b.Width * (2 * x + 1) / 16, b.Height * (2 * y + 1) / 16);
+                    h = h * 31 + ((c.R >> 3) << 10 | (c.G >> 3) << 5 | (c.B >> 3));
+                }
+            return h;
         }
 
         static Bitmap LeerPortada(object thumb)
