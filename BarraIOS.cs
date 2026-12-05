@@ -2855,6 +2855,7 @@ namespace BarraIOS
                 BarraIOS.Dock.BarraWindows(false);
                 Config.GuardarInt("BarraTareasDevuelta", 1);
             }
+            BarraIOS.Dock.Invisible(false); // si quedó invisible por un cierre inesperado, se restablece
             if (Config.LeerInt("Dock2", 0) == 1) AbrirDock();
             else BarraIOS.Dock.Revelar(true); // si quedó escondida (p. ej. tras un cierre inesperado), se devuelve
         }
@@ -3233,16 +3234,57 @@ namespace BarraIOS
         public void AbrirBandeja()
         {
             bool escondida = BarraIOS.Dock.OcultaDelTodo;
-            if (escondida) { BarraIOS.Dock.Revelada = true; BarraIOS.Dock.Revelar(true); } // se muestra un momento
+            Point donde = Cursor.Position;
+            if (escondida)
+            {
+                // La barra se "muestra" pero totalmente transparente: solo se ve el panel de iconos
+                BarraIOS.Dock.Revelada = true;
+                BarraIOS.Dock.Invisible(true);
+                BarraIOS.Dock.Revelar(true);
+            }
             Teclas.Win(0x42);
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
             t.Interval = 250;
-            t.Tick += delegate { t.Stop(); t.Dispose(); Teclas.Tecla(0x0D); if (escondida) EsconderAlCerrarBandeja(); };
+            t.Tick += delegate
+            {
+                t.Stop(); t.Dispose();
+                Teclas.Tecla(0x0D);
+                MoverPanelIconos(donde);
+                if (escondida) EsconderAlCerrarBandeja();
+            };
             t.Start();
         }
 
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECTV r);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr despues, int x, int y, int cx, int cy, uint flags);
+        [StructLayout(LayoutKind.Sequential)] struct RECTV { public int l, t, r, b; }
+
+        // Lleva el panel de iconos ocultos de Windows justo debajo del notch, donde se hizo clic
+        void MoverPanelIconos(Point donde)
+        {
+            int intentos = 0;
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 40;
+            t.Tick += delegate
+            {
+                if (++intentos > 25) { t.Stop(); t.Dispose(); return; }
+                IntPtr h = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+                if (h == IntPtr.Zero) h = FindWindow("NotifyIconOverflowWindow", null);
+                RECTV r;
+                if (h == IntPtr.Zero || !GetWindowRect(h, out r) || r.r - r.l < 20) return;
+                t.Stop(); t.Dispose();
+                int w = r.r - r.l;
+                Rectangle pant = Screen.FromPoint(donde).WorkingArea;
+                int x = Math.Max(pant.Left + 8, Math.Min(pant.Right - w - 8, donde.X - w / 2));
+                int y = IslaPantalla.Bottom + (int)(10 * s);
+                SetWindowPos(h, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010); // mover, sin cambiar tamaño ni activar
+            };
+            t.Start();
+        }
 
         // Cuando se cierra el panel de iconos ocultos, la barra de Windows vuelve a esconderse
         void EsconderAlCerrarBandeja()
@@ -3264,6 +3306,7 @@ namespace BarraIOS
                     t.Stop(); t.Dispose();
                     BarraIOS.Dock.Revelada = false;
                     if (BarraIOS.Dock.OcultaDelTodo) BarraIOS.Dock.Revelar(false);
+                    BarraIOS.Dock.Invisible(false); // la barra vuelve a ser normal (sigue escondida)
                 }
             };
             t.Start();

@@ -1844,8 +1844,39 @@ namespace BarraIOS
             return l;
         }
 
+        [DllImport("user32.dll", EntryPoint = "GetWindowLong")] static extern int LeerEstilo(IntPtr h, int idx);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLong")] static extern int PonerEstilo(IntPtr h, int idx, int val);
+        [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h, int key, byte alfa, int flags);
+
+        // Hace la barra de Windows invisible (o la devuelve a la normalidad) sin quitarla:
+        // así se puede abrir el panel de iconos ocultos sin que se vea la barra
+        public static bool BarraInvisible;
+        public static void Invisible(bool invisible)
+        {
+            try
+            {
+                foreach (IntPtr h in Barras())
+                {
+                    int ex = LeerEstilo(h, -20);
+                    if (invisible)
+                    {
+                        PonerEstilo(h, -20, ex | 0x80000);              // WS_EX_LAYERED
+                        SetLayeredWindowAttributes(h, 0, 0, 0x2);       // alfa 0
+                    }
+                    else if ((ex & 0x80000) != 0)
+                    {
+                        SetLayeredWindowAttributes(h, 0, 255, 0x2);
+                        PonerEstilo(h, -20, ex & ~0x80000);
+                    }
+                }
+                BarraInvisible = invisible;
+            }
+            catch { }
+        }
+
         public static void Revelar(bool mostrar)
         {
+            if (mostrar && !Revelada && BarraInvisible) Invisible(false); // por seguridad: nunca queda invisible
             try { foreach (IntPtr h in Barras()) ShowWindow(h, mostrar ? 8 : 0); } catch { } // SW_SHOWNA / SW_HIDE
         }
 
