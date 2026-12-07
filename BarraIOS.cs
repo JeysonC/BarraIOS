@@ -2968,6 +2968,7 @@ namespace BarraIOS
                 {
                     bool completa = m.LParam != IntPtr.Zero;
                     if (completa && BarraIOS.Dock.EsCaptura()) { base.WndProc(ref m); return; } // captura: el notch se queda
+                    if (!completa && pantallaCompleta && BarraIOS.Dock.HayPantallaCompleta(Screen.FromHandle(Handle).Bounds)) { base.WndProc(ref m); return; } // aviso falso
                     pantallaCompleta = completa;
                     TopMost = !pantallaCompleta;
                     if (pantallaCompleta) { SendToBack(); isla.Cerrar(); }
@@ -3656,7 +3657,7 @@ namespace BarraIOS
             { "Mostrar el dock", "" }, { "Ocultar la barra de tareas de Windows", "" },
             { "Administrador de tareas", "" }, { "Salir", "" },
             { "Abrir", "" }, { "Abrir otra ventana", "" }, { "Quitar del dock", "" },
-            { "Anclar al dock", "" }, { "Desanclar del dock", "" }, { "Cerrar ventana", "" }, { "Cerrar todas las ventanas", "" },
+            { "Anclar al dock", "" }, { "Desanclar del dock", "" }, { "Cerrar ventana", "" }, { "Cerrar todas las ventanas", "" }, { "Finalizar tarea", "" }, { "Restaurar", "" }, { "Minimizar", "" }, { "Maximizar", "" },
             { "Abrir mezclador de volumen", "" }, { "Configuración de sonido", "" },
             { "Tamaño del dock", "" }, { "Fondo del dock", "" }, { "Fondo del notch", "" }, { "Añadir app al dock…", "" }, { "Quitar el dock", "" },
         };
