@@ -465,6 +465,10 @@ namespace BarraIOS
             if (portada != null && !distinta) { portada.Dispose(); portada = null; } // la misma de antes: no se toca
             if (distinta) huellaPortada = huella;
 
+            // Sin portada (p. ej. llamadas o audios de WhatsApp): se muestra el logo de la app en vez de la nota musical
+            if (nueva && portada == null)
+                try { portada = BarraIOS.Dock.IconoDeApp(app, 96); } catch { portada = null; }
+
             lock (E.L)
             {
                 E.HayMusica = tit.Length > 0;
@@ -2275,6 +2279,10 @@ namespace BarraIOS
         }
 
         // Dibuja el contenido al tamaño final; durante la animación solo se escala esta imagen
+        // Con el fondo negro el notch es opaco y el texto se puede dibujar con ClearType.
+        // Con los fondos mate (semitransparentes) ClearType deja bordes de colores, así que se usa el suavizado normal
+        static bool Nitido { get { return E.NotchFondo == 0; } }
+
         void RenderCache()
         {
             RectangleF t = Objetivo();
@@ -2287,7 +2295,13 @@ namespace BarraIOS
             using (Graphics g = Graphics.FromImage(cache))
             {
                 Preparar(g);
-                g.Clear(Color.Transparent);
+                if (Nitido)
+                {
+                    // Fondo negro sólido: así el texto puede usar ClearType (nítido, como el de Windows)
+                    g.Clear(Color.Black);
+                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                }
+                else g.Clear(Color.Transparent);
                 Contenido(g, t.Width, t.Height);
             }
             cacheW = t.Width; cacheH = t.Height;
@@ -2349,6 +2363,9 @@ namespace BarraIOS
             return true;
         }
 
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int tecla);
+        bool botonAntes; // para notar el momento en que se hace clic (no mientras se mantiene apretado)
+
         void Paso(object sender, EventArgs e)
         {
             RectangleF t = Objetivo();
@@ -2365,6 +2382,13 @@ namespace BarraIOS
             Point m = Cursor.Position;
             bool dentro = new RectangleF(x, y, w, h).Contains(m) || barra.IslaPantalla.Contains(m);
             if (dentro || arrastre != 0 || (menuVol != null && menuVol.Visible)) ultimoDentro = ahora;
+            // Clic afuera del notch abierto: se cierra al instante (sin esperar la pausa al alejar el cursor)
+            bool boton = (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0 || (GetAsyncKeyState(0x04) & 0x8000) != 0;
+            bool clicNuevo = boton && !botonAntes;
+            botonAntes = boton;
+            if (clicNuevo && !dentro && arrastre == 0 && (modo == Modo.Abierto || modo == Modo.Aviso)
+                && !(menuVol != null && menuVol.Visible) && !MenuAbierto)
+            { modo = Modo.Oculto; mov = true; ultimoDentro = DateTime.MinValue; }
             if (modo == Modo.Abierto && (ahora - ultimoDentro).TotalMilliseconds > 900) { modo = Modo.Oculto; mov = true; }
             if (modo == Modo.Aviso && ahora > finAviso && !dentro) { modo = Modo.Oculto; mov = true; }
 
@@ -2434,7 +2458,9 @@ namespace BarraIOS
                         if (h <= baseH + 1.5f)
                         {
                             g.TranslateTransform(off, 0);
+                            if (Nitido) g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
                             pin.CompactaNotch(g, new RectangleF(0, 0, w, h));
+                            g.TextRenderingHint = TextRenderingHint.AntiAlias;
                             g.ResetTransform();
                         }
                     }
@@ -2448,7 +2474,15 @@ namespace BarraIOS
                         if (exacto) dst = new RectangleF(off + (float)Math.Round((w - cacheW) / 2f), 0, cache.Width, cache.Height);
                         using (GraphicsPath forma = new GraphicsPath())
                         {
-                            forma.AddRectangle(new RectangleF(off, 0, iw, ih));
+                            if (Nitido)
+                            {
+                                // La imagen del contenido trae fondo negro: se recorta un poco por dentro del borde
+                                // redondeado para que sus esquinas no asomen fuera de la silueta
+                                float ins = 1.5f, rr = Math.Max(2, (E.Notch ? Pintor.RadioNotch(ih, s) : Math.Min(ih / 2f, 30 * s)) - ins);
+                                using (GraphicsPath rp = D.Redondo(new RectangleF(off + ins, -rr, iw - 2 * ins, ih - ins + rr), rr))
+                                    forma.AddPath(rp, false);
+                            }
+                            else forma.AddRectangle(new RectangleF(off, 0, iw, ih));
                             g.SetClip(forma);
                             g.InterpolationMode = exacto ? InterpolationMode.NearestNeighbor : InterpolationMode.Bilinear;
                             if (alfa >= 0.99f) g.DrawImage(cache, dst);
@@ -2953,7 +2987,12 @@ namespace BarraIOS
                 Config.GuardarInt("BarraTareasDevuelta", 1);
             }
             BarraIOS.Dock.Invisible(false); // si quedó invisible por un cierre inesperado, se restablece
-            if (Config.LeerInt("Dock2", 0) == 1) AbrirDock();
+            // Primera instalación: el dock viene activado y la barra de Windows oculta (la experiencia completa)
+            if (Config.LeerInt("Dock2", 1) == 1)
+            {
+                AbrirDock();
+                if (Config.LeerInt("BarraOculta", -1) == -1) BarraIOS.Dock.BarraWindows(true);
+            }
             else BarraIOS.Dock.Revelar(true); // si quedó escondida (p. ej. tras un cierre inesperado), se devuelve
         }
 
@@ -3593,8 +3632,9 @@ namespace BarraIOS
             itemDock = new ToolStripMenuItem("Mostrar el dock");
             itemDock.Click += delegate
             {
-                if (DockAbierto) { Config.GuardarInt("Dock2", 0); dock.Close(); }
-                else { Config.GuardarInt("Dock2", 1); AbrirDock(); }
+                // Activar el dock oculta la barra de Windows; quitarlo la devuelve
+                if (DockAbierto) { Config.GuardarInt("Dock2", 0); BarraIOS.Dock.BarraWindows(false); dock.Close(); }
+                else { Config.GuardarInt("Dock2", 1); AbrirDock(); BarraIOS.Dock.BarraWindows(true); }
             };
             menu.Items.Add(itemDock);
 

@@ -55,10 +55,18 @@ namespace BarraIOS
         {
             s = escala;
             icono = 46 * s; pad = 9 * s; gap = 8 * s; sepAncho = 15 * s;
-            cabeza = 64 * s; pillH = 64 * s; margenAbajo = 8 * s; lateral = 40 * s; radio = 22 * s;
+            cabeza = Math.Max(64 * s, 50 * E.S); pillH = 64 * s; margenAbajo = 8 * s; lateral = 40 * s; radio = 22 * s;
             inicio.Inicio = true; inicio.Nombre = "Inicio";
-            fTip = Fuente(12.5f * s, FontStyle.Regular);
+            fTip = FuenteTip(12f * E.S); // misma letra y tamaño que la de Windows 11, sin importar el tamaño del dock
             fLetra = Fuente(20 * s, FontStyle.Bold);
+        }
+
+        // Windows 11 usa "Segoe UI Variable" en la barra de tareas; si no está, Segoe UI
+        static Font FuenteTip(float px)
+        {
+            foreach (string n in new string[] { "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI" })
+                try { using (FontFamily f = new FontFamily(n)) return new Font(f, px, FontStyle.Regular, GraphicsUnit.Pixel); } catch { }
+            return Fuente(px, FontStyle.Regular);
         }
 
         static Font Fuente(float px, FontStyle st)
@@ -257,15 +265,45 @@ namespace BarraIOS
 
             if (hover != null && dentro && !arrastrando && !sinTip)
             {
+                // Etiqueta como la de la barra de Windows 11: gris oscuro, esquinas suaves y borde fino
                 string n = hover.Nombre;
-                float tw = (float)Math.Ceiling(g.MeasureString(n, fTip).Width + 16 * s), th = (float)Math.Round(24 * s);
+                float d = E.S;
+                float tw = (float)Math.Ceiling(g.MeasureString(n, fTip).Width + 20 * d), th = (float)Math.Round(31 * d);
                 float arriba = pill.Y + pad + icono - Elevacion(hover) - icono * hover.Escala;
                 if (!float.IsNaN(hover.PT)) arriba = hover.PT;
                 float centro = float.IsNaN(hover.PL) ? hover.DX : (hover.PL + hover.PR) / 2;
                 float tx = (float)Math.Round(Math.Max(2, Math.Min(ancho - tw - 2, centro - tw / 2)));
-                RectangleF tr = new RectangleF(tx, (float)Math.Round(arriba - 8 * s - th), tw, th);
-                D.Llenar(g, Color.FromArgb(238, 12, 12, 14), tr, th / 2);
-                D.Texto(g, n, fTip, Color.White, tr, StringAlignment.Center, StringAlignment.Center);
+                RectangleF tr = new RectangleF(tx, (float)Math.Max(1, Math.Round(arriba - 10 * d - th)), tw, th);
+                // Mismo tono que la pastilla del dock (negro, mate oscuro o mate claro)
+                Color fondoTip = fondo == 0 ? Color.FromArgb(240, 12, 12, 14)
+                               : fondo == 1 ? Color.FromArgb(240, 38, 38, 44)
+                               : Color.FromArgb(245, 238, 238, 243);
+                Color bordeTip = fondo == 2 ? Color.FromArgb(45, 0, 0, 0) : Color.FromArgb(fondo == 1 ? 55 : 40, 255, 255, 255);
+                Color textoTip = fondo == 2 ? Color.FromArgb(28, 28, 32) : Color.White;
+                // El texto se dibuja en una imagen aparte, con fondo opaco: así se puede usar ClearType
+                // (el suavizado nítido de Windows), que no funciona sobre fondos transparentes
+                fondoTip = Color.FromArgb(255, fondoTip);
+                int bw = Math.Max(1, (int)tr.Width), bh = Math.Max(1, (int)tr.Height);
+                using (Bitmap bmp = new Bitmap(bw, bh, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics gb = Graphics.FromImage(bmp))
+                    using (SolidBrush tb = new SolidBrush(textoTip))
+                    using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+                    {
+                        gb.Clear(fondoTip);
+                        gb.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                        sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                        gb.DrawString(n, fTip, tb, new RectangleF(0, -0.5f * d, bw, bh), sf);
+                    }
+                    using (TextureBrush tex = new TextureBrush(bmp, WrapMode.Clamp))
+                    using (GraphicsPath fp = D.Redondo(tr, 6 * d))
+                    {
+                        tex.TranslateTransform(tr.X, tr.Y);
+                        g.FillPath(tex, fp);
+                    }
+                }
+                using (GraphicsPath bp = D.Redondo(new RectangleF(tr.X + 0.5f, tr.Y + 0.5f, tr.Width - 1, tr.Height - 1), 6 * d))
+                using (Pen bpen = new Pen(bordeTip, 1)) g.DrawPath(bpen, bp);
             }
         }
 
@@ -616,6 +654,37 @@ namespace BarraIOS
             }
             catch { return ""; }
             finally { Marshal.ReleaseComObject(it); }
+        }
+
+        // Icono de la app que reproduce (para el notch cuando no manda portada, p. ej. una llamada de WhatsApp)
+        static readonly Dictionary<string, Bitmap> iconosMedios = new Dictionary<string, Bitmap>();
+        public static Bitmap IconoDeApp(string aumid, int lado)
+        {
+            if (string.IsNullOrEmpty(aumid)) return null;
+            Bitmap b;
+            lock (iconosMedios)
+            {
+                if (!iconosMedios.TryGetValue(aumid, out b))
+                {
+                    b = IconoShell(APPS + aumid, lado);
+                    if (b == null && aumid.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Apps de escritorio: a veces se identifican solo con el nombre del .exe
+                        try
+                        {
+                            foreach (Process pr in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(aumid)))
+                            {
+                                string ruta = null;
+                                try { ruta = pr.MainModule.FileName; } catch { }
+                                if (!string.IsNullOrEmpty(ruta)) { b = IconoShell(ruta, lado); if (b != null) break; }
+                            }
+                        }
+                        catch { }
+                    }
+                    iconosMedios[aumid] = b;
+                }
+                return b != null ? new Bitmap(b) : null; // copia: la del notch se puede reemplazar sin tocar la guardada
+            }
         }
 
         // Icono tal como lo muestra el menú Inicio, en alta resolución y con transparencia
@@ -1753,7 +1822,7 @@ namespace BarraIOS
                 return;
             }
 
-            AppDock h = (v.dentro && v.presionado == null) ? v.Buscar(PointToClient(Cursor.Position)) : null;
+            AppDock h = (v.dentro && v.presionado == null && arrastreSobreActivo == false) ? v.Buscar(PointToClient(Cursor.Position)) : null;
             if (h != null && !h.Inicio && Vistas.Abiertas(h) >= 1)
             {
                 vistaUltimaVez = ahora;
@@ -1940,7 +2009,7 @@ namespace BarraIOS
             Opcion("Añadir app al dock…", delegate { ElegirApp(); });
             ToolStripMenuItem tb = Opcion("Ocultar la barra de tareas de Windows", delegate { BarraWindows(!BarraWindowsOculta()); });
             tb.Checked = BarraWindowsOculta();
-            Opcion("Quitar el dock", delegate { Config.GuardarInt("Dock2", 0); Close(); });
+            Opcion("Quitar el dock", delegate { Config.GuardarInt("Dock2", 0); BarraWindows(false); Close(); }); // la barra de Windows vuelve
             MenuW11.Aplicar(menu);
             menu.Show(this, p);
         }
@@ -1991,8 +2060,10 @@ namespace BarraIOS
         [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
         [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool unir);
         [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] static extern void SwitchToThisWindow(IntPtr h, bool altTab);
 
         AppDock arrastreSobre;
+        bool arrastreSobreActivo; // hay un archivo siendo arrastrado sobre el dock
         readonly Stopwatch arrastreReloj = new Stopwatch();
         bool arrastreAbierto;
         System.Windows.Forms.Timer muelle;
@@ -2030,7 +2101,12 @@ namespace BarraIOS
             arrastreAbierto = true;
             AppDock a = arrastreSobre;
             a.VEscala -= 2.5f; // pequeño rebote, como al hacer clic
-            if (a.Ventanas.Count > 0) AlFrente(a.Ventanas[0]);
+            if (a.Ventanas.Count > 0)
+            {
+                // Si ya tiene una ventana al frente, esa; si no, la primera (la más reciente)
+                IntPtr fg = GetForegroundWindow();
+                AlFrente(a.Ventanas.Contains(fg) ? fg : a.Ventanas[0]);
+            }
             else Lanzar(a);
         }
 
@@ -2048,12 +2124,16 @@ namespace BarraIOS
                 BringWindowToTop(h);
                 SetForegroundWindow(h);
                 if (unido) AttachThreadInput(hiloFg, yo, false);
+                // Algunas apps (p. ej. Claude, que usa Electron) no aceptan pasar al frente así mientras
+                // el Explorador arrastra: se usa el mismo cambio de ventana que hace Alt+Tab
+                if (GetForegroundWindow() != h) SwitchToThisWindow(h, true);
             }
             catch { }
         }
 
         void FinArrastre()
         {
+            arrastreSobreActivo = false;
             arrastreSobre = null; arrastreAbierto = false; arrastreReloj.Reset();
             if (muelle != null) muelle.Stop();
         }
@@ -2069,6 +2149,8 @@ namespace BarraIOS
                 muelle.Tick += Muelle;
             }
             arrastreSobre = null;
+            arrastreSobreActivo = true;
+            OcultarVistas(); // al arrastrar un archivo no se muestran miniaturas: la app pasa al frente directamente
             muelle.Start();
             ArrastreEn(new Point(e.X, e.Y), e);
         }
