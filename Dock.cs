@@ -55,9 +55,9 @@ namespace BarraIOS
         {
             s = escala;
             icono = 46 * s; pad = 9 * s; gap = 8 * s; sepAncho = 15 * s;
-            cabeza = Math.Max(64 * s, 50 * E.S); pillH = 64 * s; margenAbajo = 8 * s; lateral = 40 * s; radio = 22 * s;
+            cabeza = Math.Max(64 * s, 50 * E.Dpi); pillH = 64 * s; margenAbajo = 8 * s; lateral = 40 * s; radio = 22 * s;
             inicio.Inicio = true; inicio.Nombre = "Inicio";
-            fTip = FuenteTip(12f * E.S); // misma letra y tamaño que la de Windows 11, sin importar el tamaño del dock
+            fTip = FuenteTip(12f * E.Dpi); // misma letra y tamaño que la de Windows 11, sin importar el tamaño del dock
             fLetra = Fuente(20 * s, FontStyle.Bold);
         }
 
@@ -267,7 +267,7 @@ namespace BarraIOS
             {
                 // Etiqueta como la de la barra de Windows 11: gris oscuro, esquinas suaves y borde fino
                 string n = hover.Nombre;
-                float d = E.S;
+                float d = E.Dpi;
                 float tw = (float)Math.Ceiling(g.MeasureString(n, fTip).Width + 20 * d), th = (float)Math.Round(31 * d);
                 float arriba = pill.Y + pad + icono - Elevacion(hover) - icono * hover.Escala;
                 if (!float.IsNaN(hover.PT)) arriba = hover.PT;
@@ -448,7 +448,7 @@ namespace BarraIOS
         static float EscalaDock()
         {
             int t = Config.LeerInt("DockTamano", 100);
-            return E.S * Math.Max(60, Math.Min(150, t)) / 100f;
+            return E.Dpi * Math.Max(60, Math.Min(150, t)) / 100f;
         }
         readonly System.Windows.Forms.Timer refresco, anim;
         readonly ContextMenuStrip menu = new ContextMenuStrip();
@@ -1989,6 +1989,7 @@ namespace BarraIOS
                 it.Click += delegate { CambiarTamano(pct); };
                 tam.DropDownItems.Add(it);
             }
+            MenuW11.Radio(Items(tam));
             menu.Items.Add(tam);
             ToolStripMenuItem fon = new ToolStripMenuItem("Fondo del dock");
             string[] fondos = { "Negro", "Transparente mate (oscuro)", "Transparente mate (claro)" };
@@ -2000,18 +2001,28 @@ namespace BarraIOS
                 it.Click += delegate { CambiarFondo(f); };
                 fon.DropDownItems.Add(it);
             }
+            MenuW11.Radio(Items(fon));
             menu.Items.Add(fon);
             ToolStripMenuItem efIpad = Opcion("Efecto: estilo iPad", delegate { CambiarEfecto(false); });
             efIpad.Checked = !v.modoMac;
             ToolStripMenuItem efMac = Opcion("Efecto: estilo Mac (lupa)", delegate { CambiarEfecto(true); });
             efMac.Checked = v.modoMac;
+            MenuW11.Radio(efIpad, efMac);
             menu.Items.Add(new ToolStripSeparator());
             Opcion("Añadir app al dock…", delegate { ElegirApp(); });
             ToolStripMenuItem tb = Opcion("Ocultar la barra de tareas de Windows", delegate { BarraWindows(!BarraWindowsOculta()); });
             tb.Checked = BarraWindowsOculta();
+            MenuW11.Fijo(tb, delegate { tb.Checked = BarraWindowsOculta(); });
             Opcion("Quitar el dock", delegate { Config.GuardarInt("Dock2", 0); BarraWindows(false); Close(); }); // la barra de Windows vuelve
             MenuW11.Aplicar(menu);
             menu.Show(this, p);
+        }
+
+        static ToolStripMenuItem[] Items(ToolStripMenuItem padre)
+        {
+            List<ToolStripMenuItem> l = new List<ToolStripMenuItem>();
+            foreach (ToolStripItem x in padre.DropDownItems) { ToolStripMenuItem mi = x as ToolStripMenuItem; if (mi != null) l.Add(mi); }
+            return l.ToArray();
         }
 
         // Cambia el tamaño al instante, sin cerrar el dock (no parpadea la barra de Windows)
@@ -3069,7 +3080,7 @@ namespace BarraIOS
             App = a;
             FirmaActual = Firma(a);
             icono = a.Icono;
-            s = E.S;
+            s = E.Dpi;
             if (fTitulo == null)
             {
                 fTitulo = Fuente(new string[] { "Segoe UI" }, 12 * s, FontStyle.Regular);

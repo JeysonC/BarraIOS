@@ -104,7 +104,8 @@ namespace BarraIOS
     static class E
     {
         public static readonly object L = new object();
-        public static float S = 1f;
+        public static float S = 1f;     // escala del notch (DPI × tamaño elegido para el notch)
+        public static float Dpi = 1f;   // solo la escala de la pantalla: para el dock y los menús
 
         // Música
         public static bool MediosOk, HayMusica, Sonando;
@@ -2260,8 +2261,8 @@ namespace BarraIOS
         Bitmap cache; float cacheW, cacheH;
 
         readonly Barra barra;
-        readonly Pintor pin;
-        readonly float s;
+        Pintor pin;
+        float s;
         readonly System.Windows.Forms.Timer anim;
         Modo modo = Modo.Oculto;
         int tipoAviso;
@@ -2293,6 +2294,17 @@ namespace BarraIOS
                 cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x8; // LAYERED | TOOLWINDOW | NOACTIVATE | TOPMOST
                 return cp;
             }
+        }
+
+        // Nuevo tamaño del notch: se usa la misma ventana (cerrarla y crear otra hacía que se cerrara el menú)
+        public void CambiarEscala(Pintor p)
+        {
+            pin = p; s = p.s;
+            if (cache != null) { cache.Dispose(); cache = null; }
+            RectangleF t = Objetivo();
+            x = t.X; y = t.Y; w = t.Width; h = t.Height; vx = vy = vw = vh = 0; // salta directo al nuevo tamaño
+            if (modo != Modo.Oculto) RenderCache();
+            if (Visible || E.Notch) Pintar();
         }
 
         public Modo ModoActual { get { return modo; } }
@@ -3053,8 +3065,8 @@ namespace BarraIOS
         int estilo;      // 0 Negro, 1 Semitransparente, 2 Cristal, 3 Notch (sin barra)
         int ticksEncima; // para abrir el notch al pasar el ratón
         bool segundos;
-        readonly float s;
-        readonly int alto;
+        float s;
+        int alto;
         int msgBarra;
         bool barraRegistrada;
         bool pantallaCompleta;
@@ -3064,8 +3076,8 @@ namespace BarraIOS
         int ticks, ticksRapidos;
         bool iniciado;
 
-        readonly Pintor pin;
-        readonly Isla isla;
+        Pintor pin;
+        Isla isla;
         readonly Audio audio = new Audio();
         BarraIOS.Dock dock;
         ToolStripMenuItem itemDock, itemTaskbar;
@@ -3094,6 +3106,7 @@ namespace BarraIOS
         public Barra()
         {
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) s = g.DpiX / 96f;
+            E.Dpi = s; // el tamaño del notch no afecta al dock
             s *= Math.Max(100, Math.Min(175, Config.LeerInt("Tamano", 100))) / 100f;
             E.S = s;
             alto = (int)Math.Round(32 * s);
@@ -3673,7 +3686,10 @@ namespace BarraIOS
             if (!panelColocado) Transparente(hwnd, true); // por si se creó recién: invisible hasta estar en su sitio
             int w = r.r - r.l;
             Rectangle pant = Screen.FromPoint(destinoPanel).WorkingArea;
-            int x = Math.Max(pant.Left + 8, Math.Min(pant.Right - w - 8, destinoPanel.X - w / 2));
+            // Centrado justo debajo del notch (que se achica al abrir el panel)
+            Rectangle isl = IslaPantalla;
+            int centro = isl.Width > 0 ? isl.Left + isl.Width / 2 : pant.Left + pant.Width / 2;
+            int x = Math.Max(pant.Left + 8, Math.Min(pant.Right - w - 8, centro - w / 2));
             int y = IslaPantalla.Bottom + (int)(10 * s);
             if (r.l != x || r.t != y) SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);
             if (!panelColocado)
@@ -3739,6 +3755,7 @@ namespace BarraIOS
                 itemsEstilo[i].Click += delegate { estilo = idx; AplicarEstilo(); Config.GuardarInt("Estilo2", estilo); };
                 est.DropDownItems.Add(itemsEstilo[i]);
             }
+            MenuW11.Radio(itemsEstilo);
             menu.Items.Add(est);
 
             ToolStripMenuItem fondoN = new ToolStripMenuItem("Fondo del notch");
@@ -3750,6 +3767,9 @@ namespace BarraIOS
                 it.Click += delegate { isla.CambiarFondo(f); };
                 fondoN.DropDownItems.Add(it);
             }
+            List<ToolStripMenuItem> grupoFondo = new List<ToolStripMenuItem>();
+            foreach (ToolStripItem x in fondoN.DropDownItems) grupoFondo.Add((ToolStripMenuItem)x);
+            MenuW11.Radio(grupoFondo.ToArray());
             fondoN.DropDownOpening += delegate
             {
                 for (int i = 0; i < fondoN.DropDownItems.Count; i++)
@@ -3768,16 +3788,19 @@ namespace BarraIOS
                 {
                     if (v == Config.LeerInt("Tamano", 100)) return;
                     Config.GuardarInt("Tamano", v);
-                    Program.Reiniciar = true;
-                    Close();
+                    CambiarTamanoNotch(v);
                 };
                 tamano.DropDownItems.Add(it);
             }
+            List<ToolStripMenuItem> grupoTam = new List<ToolStripMenuItem>();
+            foreach (ToolStripItem x in tamano.DropDownItems) grupoTam.Add((ToolStripMenuItem)x);
+            MenuW11.Radio(grupoTam.ToArray());
             menu.Items.Add(tamano);
 
             itemSeg = new ToolStripMenuItem("Mostrar segundos");
             itemSeg.Checked = segundos;
             itemSeg.Click += delegate { segundos = !segundos; itemSeg.Checked = segundos; Config.GuardarInt("Segundos", segundos ? 1 : 0); Invalidate(); };
+            MenuW11.Fijo(itemSeg, null);
             menu.Items.Add(itemSeg);
 
             ToolStripMenuItem bandeja = new ToolStripMenuItem("Iconos ocultos (bandeja)");
@@ -3804,6 +3827,7 @@ namespace BarraIOS
             itemInicio = new ToolStripMenuItem("Iniciar con Windows");
             itemInicio.Checked = InicioActivo();
             itemInicio.Click += delegate { CambiarInicio(!InicioActivo()); itemInicio.Checked = InicioActivo(); };
+            MenuW11.Fijo(itemInicio, delegate { itemInicio.Checked = InicioActivo(); });
             menu.Items.Add(itemInicio);
 
             menu.Items.Add(new ToolStripSeparator());
@@ -3819,13 +3843,16 @@ namespace BarraIOS
             itemTaskbar = new ToolStripMenuItem("Ocultar la barra de tareas de Windows");
             itemTaskbar.Click += delegate { BarraIOS.Dock.BarraWindows(!BarraIOS.Dock.BarraWindowsOculta()); };
             menu.Items.Add(itemTaskbar);
-            menu.Opening += delegate
+            Action marcas = delegate
             {
                 itemDock.Checked = DockAbierto;
                 itemTaskbar.Checked = BarraIOS.Dock.BarraWindowsOculta();
                 itemInicio.Checked = InicioActivo();
                 itemSeg.Checked = segundos;
             };
+            MenuW11.Fijo(itemDock, marcas);     // activar el dock también cambia la barra de Windows
+            MenuW11.Fijo(itemTaskbar, marcas);
+            menu.Opening += delegate { marcas(); };
 
             menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem tm = new ToolStripMenuItem("Administrador de tareas");
@@ -3841,6 +3868,23 @@ namespace BarraIOS
             version.Enabled = false;
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(version);
+        }
+
+        // Cambia el tamaño del notch al instante, sin reiniciar el programa (el dock no se toca)
+        void CambiarTamanoNotch(int pct)
+        {
+            s = E.Dpi * Math.Max(100, Math.Min(175, pct)) / 100f;
+            E.S = s;
+            alto = (int)Math.Round(32 * s);
+            int pestana = pin.Pestana;
+            pin = new Pintor(s);
+            pin.Pestana = pestana;
+            MenuW11.Mantener(800); // los cambios de ventana de abajo no deben cerrar el menú
+            if (IsHandleCreated) Posicionar();   // recoloca la barra / el notch con el nuevo alto
+            Invalidate(); Update();              // recalcula las zonas (dónde va el notch) con el nuevo tamaño
+            isla.CambiarEscala(pin);
+            if (E.Notch && !pantallaCompleta && !isla.Visible) isla.MostrarCompacta();
+            Invalidate();
         }
 
         public void ElegirProyecto()
@@ -3952,7 +3996,7 @@ namespace BarraIOS
 
         public static void Aplicar(ToolStripDropDown m)
         {
-            s = E.S;
+            s = E.Dpi;
             if (fTexto == null)
             {
                 fTexto = Fuente(new string[] { "Segoe UI Variable Text", "Segoe UI" }, 10f);
@@ -3974,16 +4018,100 @@ namespace BarraIOS
                 mi.Padding = new Padding(0, (int)(5 * s), (int)(40 * s), (int)(5 * s)); // espacio para la marca y la flecha
                 string g;
                 mi.Tag = glifos.TryGetValue(mi.Text, out g) ? g : null;
-                if (mi.HasDropDownItems) Aplicar(mi.DropDown);
+                if (mi.HasDropDownItems)
+                {
+                    Aplicar(mi.DropDown);
+                    if (!Pegados.Contains(mi)) { Pegados.Add(mi); ToolStripMenuItem padre = mi; mi.DropDownOpened += delegate { Pegar(padre); }; }
+                }
             }
             if (!Preparados.Contains(m))
             {
                 Preparados.Add(m);
+                m.ItemClicked += (o, e) =>
+                {
+                    Action despues;
+                    if (e.ClickedItem == null || !fijos.TryGetValue(e.ClickedItem, out despues)) return;
+                    mantenerHasta = DateTime.Now.AddMilliseconds(500);
+                    try { m.BeginInvoke((MethodInvoker)delegate { try { despues(); m.Invalidate(); } catch { } }); } catch { }
+                };
+                m.Closing += (o, e) =>
+                {
+                    // Clic en una opción "fija": el menú (y su submenú) se queda abierto
+                    if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && DateTime.Now < mantenerHasta) e.Cancel = true;
+                    else if (DateTime.Now < protegerHasta && e.CloseReason != ToolStripDropDownCloseReason.Keyboard
+                             && e.CloseReason != ToolStripDropDownCloseReason.CloseCalled) e.Cancel = true;
+                };
                 m.Opened += delegate { Redondear(m); if (!(m.OwnerItem != null)) { try { SetForegroundWindow(m.Handle); } catch { } Vigilar(m); } };
             }
         }
 
         static readonly List<ToolStripDropDown> Preparados = new List<ToolStripDropDown>();
+        static readonly List<ToolStripMenuItem> Pegados = new List<ToolStripMenuItem>();
+
+        // Windows deja un hueco grande entre el menú y su submenú: se pega al lado, como en Windows 11
+        // (separación mínima y la primera opción a la altura de la opción señalada)
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECTM r);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr despues, int x, int y, int cx, int cy, uint flags);
+        [StructLayout(LayoutKind.Sequential)] struct RECTM { public int l, t, r, b; }
+
+        static void Pegar(ToolStripMenuItem mi)
+        {
+            ToolStripDropDown sub = mi.DropDown, padre = mi.Owner as ToolStripDropDown;
+            if (sub == null || padre == null || !sub.IsHandleCreated) return;
+            Colocar(mi, sub, padre);
+            // WinForms a veces vuelve a ubicarlo justo después de mostrarlo: se corrige otra vez en el siguiente ciclo
+            try { sub.BeginInvoke((MethodInvoker)delegate { Colocar(mi, sub, padre); }); } catch { }
+        }
+
+        static void Colocar(ToolStripMenuItem mi, ToolStripDropDown sub, ToolStripDropDown padre)
+        {
+            try
+            {
+                if (!sub.Visible) return;
+                RECTM pr, sr;
+                if (!GetWindowRect(padre.Handle, out pr) || !GetWindowRect(sub.Handle, out sr)) return;
+                int sw = sr.r - sr.l, sh = sr.b - sr.t;
+                Rectangle item = padre.RectangleToScreen(mi.Bounds);
+                int sep = (int)Math.Round(3 * s);
+                Rectangle pant = Screen.FromHandle(padre.Handle).WorkingArea;
+                bool derecha = sr.l >= (pr.l + pr.r) / 2;
+                int x = derecha ? pr.r + sep : pr.l - sw - sep;
+                if (x + sw > pant.Right) x = pr.l - sw - sep;   // no cabe a la derecha
+                if (x < pant.Left) x = pr.r + sep;
+                int y = item.Top - sub.Padding.Top;
+                y = Math.Max(pant.Top, Math.Min(pant.Bottom - sh, y));
+                if (x != sr.l || y != sr.t)
+                    SetWindowPos(sub.Handle, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010); // sin cambiar tamaño, orden ni foco
+            }
+            catch { }
+        }
+
+        // Opciones que, al hacer clic, NO cierran el menú (activar/desactivar o elegir entre varias),
+        // para poder seguir configurando. Lo demás (abrir algo, salir…) lo cierra como siempre.
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ToolStripItem, Action> fijos =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<ToolStripItem, Action>();
+        static DateTime mantenerHasta = DateTime.MinValue, protegerHasta = DateTime.MinValue;
+
+        // Durante un instante, ningún cierre automático del menú (p. ej. al reacomodar ventanas por un cambio de tamaño)
+        public static void Mantener(int ms) { protegerHasta = DateTime.Now.AddMilliseconds(ms); }
+
+        // despues: se ejecuta tras el clic para actualizar las marcas del menú
+        public static T Fijo<T>(T it, Action despues) where T : ToolStripItem
+        {
+            fijos.Remove(it);
+            fijos.Add(it, despues ?? delegate { });
+            return it;
+        }
+
+        // Grupo de opciones donde solo una está marcada (estilo, fondo, tamaño…)
+        public static void Radio(params ToolStripMenuItem[] grupo)
+        {
+            foreach (ToolStripMenuItem it in grupo)
+            {
+                ToolStripMenuItem este = it;
+                Fijo(este, delegate { foreach (ToolStripMenuItem g in grupo) g.Checked = g == este; });
+            }
+        }
 
         static void Redondear(ToolStripDropDown m)
         {
