@@ -1862,7 +1862,7 @@ namespace BarraIOS
                 bool enc = botones[i].Contains(Raton);
                 using (SolidBrush b = new SolidBrush(enc ? Color.FromArgb(70, 70, 74) : Col.Tarjeta))
                     g.FillEllipse(b, botones[i]);
-                D.Texto(g, glifos[i], fGlifoG, Color.White, botones[i], StringAlignment.Center, StringAlignment.Center);
+                GlifoCentrado(g, glifos[i], fGlifoG, Color.White, botones[i]);
             }
             y += d + 18 * s;
 
@@ -1875,14 +1875,65 @@ namespace BarraIOS
         void Tarjeta(Graphics g, RectangleF r, string glifo, Color color, bool activo, string titulo, string sub)
         {
             bool enc = r.Contains(Raton);
-            D.Llenar(g, enc ? Color.FromArgb(52, 52, 56) : Col.Tarjeta, r, r.Height / 2);
-            float dc = 36 * s;
-            RectangleF c = new RectangleF(r.X + 10 * s, r.Y + (r.Height - dc) / 2, dc, dc);
-            using (SolidBrush b = new SolidBrush(activo ? color : Apagado)) g.FillEllipse(b, c);
-            D.Texto(g, glifo, fGlifo, Color.White, c, StringAlignment.Center, StringAlignment.Center);
-            float tx = c.Right + 10 * s, tw = r.Right - tx - 12 * s;
-            D.Texto(g, titulo, fPeqB, Color.White, new RectangleF(tx, r.Y + 10 * s, tw, 18 * s));
-            D.Texto(g, sub, fPeq, Col.Gris, new RectangleF(tx, r.Y + 28 * s, tw, 17 * s));
+            // Fondo de la tarjeta con un borde de luz muy fino (efecto vidrio)
+            D.Llenar(g, enc ? Color.FromArgb(50, 50, 55) : Col.Tarjeta, r, r.Height / 2);
+            using (GraphicsPath borde = D.Redondo(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1), r.Height / 2))
+            using (Pen p = new Pen(Color.FromArgb(enc ? 26 : 16, 255, 255, 255), 1))
+                g.DrawPath(p, borde);
+
+            // Círculo a la izquierda, concéntrico con el borde redondeado de la tarjeta
+            // (mismo margen a la izquierda, arriba y abajo)
+            float dc = 36 * s, sepT = 11 * s;
+            float m = (r.Height - dc) / 2;
+            RectangleF c = new RectangleF((float)Math.Round(r.X + m), (float)Math.Round(r.Y + m), dc, dc);
+
+            if (activo)
+            {
+                // Círculo con degradado suave (más claro arriba) y un halo tenue
+                using (SolidBrush halo = new SolidBrush(Color.FromArgb(40, color)))
+                    g.FillEllipse(halo, RectangleF.Inflate(c, 2.5f * s, 2.5f * s));
+                using (LinearGradientBrush b = new LinearGradientBrush(c, Aclarar(color, 38), color, 90f))
+                    g.FillEllipse(b, c);
+            }
+            else
+            {
+                using (SolidBrush b = new SolidBrush(Apagado)) g.FillEllipse(b, c);
+                using (Pen p = new Pen(Color.FromArgb(22, 255, 255, 255), 1)) g.DrawEllipse(p, c.X + 0.5f, c.Y + 0.5f, c.Width - 1, c.Height - 1);
+            }
+            GlifoCentrado(g, glifo, fGlifo, activo ? Color.White : Color.FromArgb(220, 220, 225), c);
+
+            float tx = c.Right + sepT, tw = Math.Max(10, r.Right - tx - 14 * s);
+            float altoT = 18 * s, altoS = 16 * s, top = r.Y + (r.Height - (altoT + altoS)) / 2;
+            D.Texto(g, titulo, fPeqB, Color.White, new RectangleF(tx, top, tw, altoT));
+            D.Texto(g, sub, fPeq, activo ? Color.FromArgb(185, 185, 192) : Col.Gris, new RectangleF(tx, top + altoT, tw, altoS));
+        }
+
+        static Color Aclarar(Color c, int n)
+        {
+            return Color.FromArgb(c.A, Math.Min(255, c.R + n), Math.Min(255, c.G + n), Math.Min(255, c.B + n));
+        }
+
+        // Dibuja un icono de la fuente de símbolos centrado de verdad (según su forma, no su caja de texto)
+        static void GlifoCentrado(Graphics g, string glifo, Font f, Color color, RectangleF caja)
+        {
+            try
+            {
+                using (GraphicsPath gp = new GraphicsPath())
+                {
+                    float em = f.SizeInPoints * g.DpiY / 72f;
+                    if (f.Unit == GraphicsUnit.Pixel) em = f.Size;
+                    gp.AddString(glifo, f.FontFamily, (int)f.Style, em, PointF.Empty, StringFormat.GenericTypographic);
+                    RectangleF b = gp.GetBounds();
+                    if (b.Width <= 0 || b.Height <= 0) throw new Exception();
+                    using (Matrix m = new Matrix())
+                    {
+                        m.Translate((float)Math.Round(caja.X + (caja.Width - b.Width) / 2 - b.X, 1), (float)Math.Round(caja.Y + (caja.Height - b.Height) / 2 - b.Y, 1));
+                        gp.Transform(m);
+                    }
+                    using (SolidBrush br = new SolidBrush(color)) g.FillPath(br, gp);
+                }
+            }
+            catch { D.Texto(g, glifo, f, color, caja, StringAlignment.Center, StringAlignment.Center); }
         }
 
         void Trabajo(Graphics g, float x0, float y, float cw)
