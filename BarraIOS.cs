@@ -416,9 +416,51 @@ namespace BarraIOS
             return pi == null ? null : pi.GetValue(o, null);
         }
 
+        static volatile object sesActual; // la sesión que se muestra en el notch (a ella van los botones)
+
+        // Elige qué reproducción mostrar: la "actual" de Windows si está sonando; si no, cualquiera que esté sonando
+        // (p. ej. YouTube sonando mientras Spotify está en pausa); si nada suena, la actual de Windows
+        static object ElegirSesion()
+        {
+            object actual = tMgr.GetMethod("GetCurrentSession").Invoke(mgr, null);
+            if (actual != null && Estado(actual) == 4) return actual;
+            try
+            {
+                System.Collections.IEnumerable todas = tMgr.GetMethod("GetSessions").Invoke(mgr, null) as System.Collections.IEnumerable;
+                if (todas != null) foreach (object s in todas) if (s != null && Estado(s) == 4) return s;
+            }
+            catch { }
+            return actual;
+        }
+
+        static int Estado(object ses)
+        {
+            try { return Convert.ToInt32(P(tPlay, tSes.GetMethod("GetPlaybackInfo").Invoke(ses, null), "PlaybackStatus")); }
+            catch { return 0; }
+        }
+
+        // Play/pausa, anterior y siguiente van directo a la reproducción que se ve en el notch.
+        // Antes se usaban las teclas multimedia, y Windows las mandaba a "su" reproducción actual,
+        // que a veces era otra (p. ej. Spotify en pausa en vez de YouTube)
+        public static void Ordenar(int cual) // 0 play/pausa, 1 anterior, 2 siguiente
+        {
+            byte tecla = cual == 0 ? Teclas.PLAY : cual == 1 ? Teclas.ANTERIOR : Teclas.SIGUIENTE;
+            object ses = sesActual;
+            if (ses == null || mgr == null) { Teclas.Tecla(tecla); return; }
+            string metodo = cual == 0 ? "TryTogglePlayPauseAsync" : cual == 1 ? "TrySkipPreviousAsync" : "TrySkipNextAsync";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool hecho = false;
+                try { object r = Esperar(tSes.GetMethod(metodo).Invoke(ses, null), typeof(bool)); hecho = r is bool && (bool)r; }
+                catch { }
+                if (!hecho && cual == 0) Teclas.Tecla(tecla); // play/pausa: como respaldo, la tecla multimedia
+            });
+        }
+
         static void Leer()
         {
-            object ses = tMgr.GetMethod("GetCurrentSession").Invoke(mgr, null);
+            object ses = ElegirSesion();
+            sesActual = ses;
             if (ses == null)
             {
                 lock (E.L) { E.HayMusica = false; E.Sonando = false; E.Dur = 0; }
@@ -1057,6 +1099,14 @@ namespace BarraIOS
         [DllImport("dxva2.dll")] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMon, uint n, [Out] PHYSICAL_MONITOR[] arr);
         [DllImport("dxva2.dll")] static extern bool GetMonitorBrightness(IntPtr h, out uint min, out uint cur, out uint max);
         [DllImport("dxva2.dll")] static extern bool SetMonitorBrightness(IntPtr h, uint v);
+        [DllImport("dxva2.dll")] static extern bool DestroyPhysicalMonitor(IntPtr h);
+        // Acceso directo al control de brillo del monitor (código VCP 0x10), como hacen Twinkle Tray o Monitorian.
+        // Es más rápido y confiable que GetMonitorBrightness, que antes lee y analiza toda la lista de
+        // capacidades del monitor (lento, y algunos monitores la mandan incompleta a ratos)
+        [DllImport("dxva2.dll", SetLastError = true)] static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr h, byte codigo, IntPtr tipo, out uint actual, out uint maximo);
+        [DllImport("dxva2.dll", SetLastError = true)] static extern bool SetVCPFeature(IntPtr h, byte codigo, uint valor);
+        static bool[] vcp = new bool[0]; // por monitor: true = acceso directo, false = API clásica
+        static volatile bool redetectar; // cambió la pantalla o la PC volvió de suspensión
 
         public static volatile bool Soportado;
         public static volatile int Valor = -1;
@@ -1067,6 +1117,13 @@ namespace BarraIOS
 
         public static void Iniciar()
         {
+            // Al cambiar de pantalla o despertar la PC, las conexiones con el monitor se renuevan
+            try
+            {
+                Microsoft.Win32.SystemEvents.DisplaySettingsChanged += delegate { redetectar = true; ev.Set(); };
+                Microsoft.Win32.SystemEvents.PowerModeChanged += (o, e) => { if (e.Mode == Microsoft.Win32.PowerModes.Resume) { redetectar = true; ev.Set(); } };
+            }
+            catch { }
             Thread t = new Thread(Bucle);
             t.IsBackground = true;
             t.Priority = ThreadPriority.BelowNormal;
@@ -1085,10 +1142,25 @@ namespace BarraIOS
 
         static void Bucle()
         {
-            try { Detectar(); } catch { }
-            int aplicado = -1, verificar = 0;
+            // Si el monitor no responde (ocupado, recién encendido…), se vuelve a intentar: antes se probaba
+            // una sola vez al arrancar y, si fallaba, el brillo no aparecía hasta reiniciar BarraIOS.
+            // Un monitor sin DDC/CI nunca responde, así que en ese caso el brillo sigue sin mostrarse.
+            int intentos = 0;
+            while (!Soportado)
+            {
+                try { Detectar(); } catch { }
+                if (Soportado) break;
+                intentos++;
+                bool yaVisto = Config.LeerInt("BrilloVisto", 0) == 1; // en esta PC ya funcionó alguna vez
+                int espera = intentos <= 5 ? 3000 : yaVisto ? 15000 : 60000;
+                ev.WaitOne(espera);
+                redetectar = false;
+            }
+            try { Config.GuardarInt("BrilloVisto", 1); } catch { }
+            int aplicado = -1, verificar = 0, fallos = 0;
             while (Soportado)
             {
+                if (redetectar) { redetectar = false; Thread.Sleep(1500); try { Detectar(); } catch { } }
                 // Tras un cambio se revisa al poco tiempo que el monitor de verdad lo haya aplicado
                 bool senal = ev.WaitOne(verificar > 0 ? 400 : 30000);
                 try
@@ -1109,7 +1181,12 @@ namespace BarraIOS
                         if (v >= 0 && Math.Abs(v - aplicado) > 1) { Aplicar(aplicado); verificar--; } // no se aplicó: se reintenta
                         else verificar = 0;
                     }
-                    else if (!senal) { int v = Leer(); if (v >= 0) Valor = v; } // cambios hechos desde los botones del monitor
+                    else if (!senal)
+                    {
+                        int v = Leer(); // cambios hechos desde los botones del monitor
+                        if (v >= 0) { Valor = v; fallos = 0; }
+                        else if (++fallos >= 2) { fallos = 0; try { Detectar(); } catch { } } // conexión vencida: se renueva
+                    }
                 }
                 catch { }
             }
@@ -1121,39 +1198,65 @@ namespace BarraIOS
             try { v = LeerWmi(); } catch { }
             if (v >= 0) { modo = 1; Valor = v; Soportado = true; return; }
 
+            if (modo == 2) foreach (IntPtr viejo in monitores) { try { DestroyPhysicalMonitor(viejo); } catch { } }
             System.Collections.Generic.List<IntPtr> lista = new System.Collections.Generic.List<IntPtr>();
             System.Collections.Generic.List<uint> mins = new System.Collections.Generic.List<uint>(), maxs = new System.Collections.Generic.List<uint>();
+            System.Collections.Generic.List<bool> dir = new System.Collections.Generic.List<bool>();
+            Diag("--- detectando (" + DateTime.Now.ToString("HH:mm:ss") + ") ---");
             foreach (Screen sc in Screen.AllScreens)
             {
                 PUNTO p; p.x = sc.Bounds.X + sc.Bounds.Width / 2; p.y = sc.Bounds.Y + sc.Bounds.Height / 2;
                 IntPtr hm = MonitorFromPoint(p, 2);
                 uint n;
-                if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) || n == 0) continue;
+                if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) || n == 0) { Diag("pantalla " + sc.DeviceName + ": Windows no da acceso al monitor físico"); continue; }
                 PHYSICAL_MONITOR[] arr = new PHYSICAL_MONITOR[n];
-                if (!GetPhysicalMonitorsFromHMONITOR(hm, n, arr)) continue;
+                if (!GetPhysicalMonitorsFromHMONITOR(hm, n, arr)) { Diag("pantalla " + sc.DeviceName + ": no se pudo abrir el monitor físico"); continue; }
                 foreach (PHYSICAL_MONITOR pm in arr)
                 {
-                    uint mn, cur, mx;
-                    if (GetMonitorBrightness(pm.h, out mn, out cur, out mx) && mx > mn) { lista.Add(pm.h); mins.Add(mn); maxs.Add(mx); }
+                    // El monitor a veces no contesta a la primera: hasta 3 intentos por cada forma
+                    uint mn = 0, cur = 0, mx = 0; bool ok = false, directo = false;
+                    for (int k = 0; k < 3 && !ok; k++)
+                    {
+                        ok = GetVCPFeatureAndVCPFeatureReply(pm.h, 0x10, IntPtr.Zero, out cur, out mx) && mx > 0;
+                        if (ok) { directo = true; mn = 0; break; }
+                        int err = Marshal.GetLastWin32Error();
+                        Diag("monitor \"" + pm.desc + "\": VCP 0x10 sin respuesta (intento " + (k + 1) + ", error 0x" + err.ToString("X") + ")");
+                        Thread.Sleep(120);
+                    }
+                    for (int k = 0; k < 2 && !ok; k++)
+                    {
+                        ok = GetMonitorBrightness(pm.h, out mn, out cur, out mx) && mx > mn;
+                        if (!ok) { Diag("monitor \"" + pm.desc + "\": GetMonitorBrightness falló (error 0x" + Marshal.GetLastWin32Error().ToString("X") + ")"); Thread.Sleep(150); }
+                    }
+                    if (ok)
+                    {
+                        lista.Add(pm.h); mins.Add(mn); maxs.Add(mx); dir.Add(directo);
+                        Diag("monitor \"" + pm.desc + "\": OK (" + (directo ? "acceso directo" : "API clásica") + ", brillo " + cur + " de " + mx + ")");
+                    }
+                    else { try { DestroyPhysicalMonitor(pm.h); } catch { } }
                 }
             }
-            monitores = lista.ToArray(); minimos = mins.ToArray(); maximos = maxs.ToArray();
+            monitores = lista.ToArray(); minimos = mins.ToArray(); maximos = maxs.ToArray(); vcp = dir.ToArray();
+            if (monitores.Length == 0) Diag("resultado: ningún monitor permite cambiar el brillo ahora mismo");
             if (monitores.Length > 0)
             {
                 modo = 2;
                 v = Leer();
                 if (v >= 0) { Valor = v; Soportado = true; }
             }
+            else if (modo == 2) monitores = new IntPtr[0];
         }
 
         static int Leer()
         {
             if (modo == 1) return LeerWmi();
-            foreach (IntPtr h in monitores)
+            for (int i = 0; i < monitores.Length; i++)
             {
-                uint mn, cur, mx;
-                if (GetMonitorBrightness(h, out mn, out cur, out mx) && mx > mn)
-                    return (int)Math.Round(100.0 * (cur - mn) / (mx - mn));
+                uint mn = minimos[i], cur, mx;
+                bool ok = i < vcp.Length && vcp[i]
+                    ? GetVCPFeatureAndVCPFeatureReply(monitores[i], 0x10, IntPtr.Zero, out cur, out mx) && mx > 0
+                    : GetMonitorBrightness(monitores[i], out mn, out cur, out mx) && mx > mn;
+                if (ok) return (int)Math.Round(100.0 * (cur - mn) / Math.Max(1, mx - mn));
             }
             return -1;
         }
@@ -1167,15 +1270,31 @@ namespace BarraIOS
                 // El rango del monitor se guardó al detectarlo: ya no se pregunta antes de cada cambio (era lo que demoraba)
                 uint mn = minimos[i], mx = maximos[i];
                 uint val = (uint)(mn + (mx - mn) * v / 100);
-                if (!SetMonitorBrightness(monitores[i], val))
+                bool directo = i < vcp.Length && vcp[i];
+                if (!(directo ? SetVCPFeature(monitores[i], 0x10, val) : SetMonitorBrightness(monitores[i], val)))
                 {
                     Thread.Sleep(ESPACIO_DDC);
-                    if (!SetMonitorBrightness(monitores[i], val)) fallo = true;
+                    if (!(directo ? SetVCPFeature(monitores[i], 0x10, val) : SetMonitorBrightness(monitores[i], val))) fallo = true;
                 }
                 desdeOrden.Restart();
             }
             // Tras suspender o reconectar el monitor, sus "manijas" dejan de servir: se vuelve a detectar
             if (fallo) { try { Detectar(); } catch { } }
+        }
+
+        // Registro de diagnóstico: %LOCALAPPDATA%\BarraIOS\brillo.txt (solo lo de la última detección)
+        static readonly System.Collections.Generic.List<string> diag = new System.Collections.Generic.List<string>();
+        static void Diag(string linea)
+        {
+            try
+            {
+                if (linea.StartsWith("---")) diag.Clear();
+                diag.Add(linea);
+                string dirLog = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BarraIOS");
+                Directory.CreateDirectory(dirLog);
+                File.WriteAllLines(Path.Combine(dirLog, "brillo.txt"), diag.ToArray());
+            }
+            catch { }
         }
 
         static int LeerWmi()
@@ -2387,6 +2506,7 @@ namespace BarraIOS
                 }
                 else g.Clear(Color.Transparent);
                 Contenido(g, t.Width, t.Height);
+                AplicarPresion(g, cache);
             }
             cacheW = t.Width; cacheH = t.Height;
         }
@@ -2398,6 +2518,12 @@ namespace BarraIOS
         // Estilo notch: la isla en reposo (hora, clima, música) también se dibuja en esta ventana,
         // que tiene transparencia real por píxel: los bordes curvos salen suavizados
         public bool Abierta { get { return modo != Modo.Oculto; } }
+
+        // ¿El cursor está sobre la isla tal como se ve ahora (p. ej. el aviso de canción nueva)?
+        public bool Contiene(Point pantalla)
+        {
+            return Visible && new RectangleF(x, y, w, h).Contains(pantalla);
+        }
 
         public void MostrarCompacta()
         {
@@ -2487,9 +2613,11 @@ namespace BarraIOS
                 return;
             }
             moviendo = mov;
+            bool pres = modo == Modo.Abierto && AnimarPresion(dt);
+            if (modo != Modo.Abierto && !presRect.IsEmpty) { presRect = RectangleF.Empty; hund = vHund = 0; }
             if (!mov && modo != Modo.Oculto) RenderCache(); // en reposo: contenido fresco (música, visualizador…)
-            RelojFino(mov);
-            anim.Interval = mov ? 1 : 40;
+            RelojFino(mov || pres);
+            anim.Interval = (mov || pres) ? 1 : 40;
             Pintar();
             if (mov) try { DwmFlush(); } catch { } // sincroniza con la frecuencia del monitor
         }
@@ -2665,6 +2793,67 @@ namespace BarraIOS
             }
         }
 
+        // ---------- Efecto de presionar un botón ----------
+        // El botón se hunde un poco (se achica y oscurece) mientras se mantiene apretado y vuelve con un
+        // pequeño rebote al soltarlo. Se aplica sobre la imagen ya dibujada, así sirve para cualquier botón.
+        RectangleF presRect = RectangleF.Empty;
+        float hund, vHund, hundObjetivo;
+
+        void Presionar(RectangleF r)
+        {
+            presRect = r; hundObjetivo = 1;
+            if (!anim.Enabled) anim.Start();
+            anim.Interval = 1;
+        }
+
+        void Soltar() { hundObjetivo = 0; }
+
+        // Avanza la animación; devuelve true mientras se mueve
+        bool AnimarPresion(float dt)
+        {
+            if (presRect.IsEmpty) return false;
+            // al hundirse: rápido y sin rebote; al soltar: con un poquito de rebote
+            bool m = hundObjetivo > 0 ? Resorte(ref hund, ref vHund, hundObjetivo, dt, 0.07f, 1.0f)
+                                      : Resorte(ref hund, ref vHund, 0, dt, 0.22f, 0.55f);
+            if (!m && hundObjetivo == 0) { hund = 0; vHund = 0; presRect = RectangleF.Empty; return true; } // último cuadro
+            return m;
+        }
+
+        void AplicarPresion(Graphics g, Bitmap img)
+        {
+            if (presRect.IsEmpty || Math.Abs(hund) < 0.002f) return;
+            Rectangle ri = Rectangle.Round(RectangleF.Inflate(presRect, 3 * s, 3 * s));
+            ri.Intersect(new Rectangle(0, 0, img.Width, img.Height));
+            if (ri.Width < 2 || ri.Height < 2) return;
+            using (Bitmap sub = img.Clone(ri, img.PixelFormat))
+            {
+                g.SetClip(ri);
+                g.Clear(Nitido ? Color.Black : Color.Transparent);
+                g.ResetClip();
+                float k = 1 - 0.08f * hund;           // se achica hasta un 8 %
+                float luz = 1 - 0.16f * Math.Max(0, hund); // y se oscurece un poco
+                float cw = ri.Width * k, ch = ri.Height * k;
+                float dx = ri.X + (ri.Width - cw) / 2, dy = ri.Y + (ri.Height - ch) / 2;
+                using (ImageAttributes ia = new ImageAttributes())
+                {
+                    ColorMatrix cm = new ColorMatrix();
+                    cm.Matrix00 = luz; cm.Matrix11 = luz; cm.Matrix22 = luz;
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(sub, new PointF[] { new PointF(dx, dy), new PointF(dx + cw, dy), new PointF(dx, dy + ch) },
+                                new RectangleF(0, 0, sub.Width, sub.Height), GraphicsUnit.Pixel, ia);
+                }
+            }
+        }
+
+        // Para los botones que cierran el notch: primero se ve el botón hundirse y luego se ejecuta
+        void Despues(int ms, Action accion)
+        {
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = ms;
+            t.Tick += delegate { t.Stop(); t.Dispose(); Soltar(); try { accion(); } catch { } };
+            t.Start();
+        }
+
         // ---------- Ratón ----------
         protected override void OnMouseDown(MouseEventArgs e)
         {
@@ -2674,7 +2863,18 @@ namespace BarraIOS
             if (modo == Modo.Aviso || modo == Modo.Oculto) { Cambiar(Modo.Abierto); return; }
             if (modo != Modo.Abierto) return;
 
-            if (E.Notch && pin.bBandeja.Contains(p)) { Cambiar(Modo.Oculto); barra.AbrirBandeja(); return; }
+            // Efecto de presionar en los botones del notch
+            RectangleF boton = RectangleF.Empty;
+            foreach (RectangleF r in new RectangleF[] { pin.bPlay, pin.bPrev, pin.bNext, pin.bMute, pin.bBandeja })
+                if (!r.IsEmpty && r.Contains(p)) { boton = r; break; }
+            if (boton.IsEmpty && pin.Pestana == 2)
+            {
+                foreach (RectangleF r in pin.tarjetas) if (r.Contains(p)) { boton = r; break; }
+                foreach (RectangleF r in pin.botones) if (r.Contains(p)) { boton = r; break; }
+            }
+            if (!boton.IsEmpty) Presionar(boton);
+
+            if (E.Notch && pin.bBandeja.Contains(p)) { Despues(110, delegate { Cambiar(Modo.Oculto); barra.AbrirBandeja(); }); return; }
             if (pin.segInicio.Contains(p)) { pin.Pestana = 0; Config.GuardarInt("Pestana", 0); }
             else if (pin.segTrabajo.Contains(p)) { pin.Pestana = 1; Config.GuardarInt("Pestana", 1); }
             else if (pin.segControl.Contains(p)) { pin.Pestana = 2; Config.GuardarInt("Pestana", 2); }
@@ -2682,12 +2882,12 @@ namespace BarraIOS
             else if (pin.Pestana == 2 && ClicControl(p)) return;
             else if (pin.bPlay.Contains(p))
             {
-                Teclas.Tecla(Teclas.PLAY);
+                Medios.Ordenar(0);
                 double ahora = E.PosActual();
                 lock (E.L) { E.Pos = ahora; E.PosHora = DateTime.Now; E.Sonando = !E.Sonando; }
             }
-            else if (pin.bPrev.Contains(p)) Teclas.Tecla(Teclas.ANTERIOR);
-            else if (pin.bNext.Contains(p)) Teclas.Tecla(Teclas.SIGUIENTE);
+            else if (pin.bPrev.Contains(p)) Medios.Ordenar(1);
+            else if (pin.bNext.Contains(p)) Medios.Ordenar(2);
             else if (pin.bMute.Contains(p)) barra.AlternarMudo();
             else if (pin.sVol.Contains(p)) { arrastre = 1; Arrastrar(p); }
             else if (!pin.sBri.IsEmpty && pin.sBri.Contains(p)) { arrastre = 2; Arrastrar(p); }
@@ -2707,8 +2907,8 @@ namespace BarraIOS
             for (int i = 0; i < 4; i++)
             {
                 if (!pin.tarjetas[i].Contains(p)) continue;
-                if (i == 0) { Cambiar(Modo.Oculto); Abrir("ms-availablenetworks:"); }      // lista de redes de Windows
-                else if (i == 1) { Cambiar(Modo.Oculto); Abrir("ms-settings:bluetooth"); }
+                if (i == 0) Despues(110, delegate { Cambiar(Modo.Oculto); Abrir("ms-availablenetworks:"); });      // lista de redes de Windows
+                else if (i == 1) Despues(110, delegate { Cambiar(Modo.Oculto); Abrir("ms-settings:bluetooth"); });
                 else if (i == 2) { CambiarModoOscuro(!Pintor.ModoOscuro()); RenderCache(); Pintar(); }
                 else
                 {
@@ -2722,16 +2922,20 @@ namespace BarraIOS
             for (int i = 0; i < 6; i++)
             {
                 if (!pin.botones[i].Contains(p)) continue;
-                Cambiar(Modo.Oculto);
-                switch (i)
+                int cual = i;
+                Despues(110, delegate
                 {
-                    case 0: Abrir("ms-screenclip:"); break;                 // recorte de pantalla
-                    case 1: Abrir("explorer.exe"); break;                    // archivos
-                    case 2: Abrir("calc.exe"); break;                        // calculadora
-                    case 3: Teclas.Win(0x4E); break;                         // notificaciones (Win+N)
-                    case 4: Abrir("ms-settings:"); break;                    // configuración
-                    case 5: try { LockWorkStation(); } catch { } break;      // bloquear
-                }
+                    Cambiar(Modo.Oculto);
+                    switch (cual)
+                    {
+                        case 0: Abrir("ms-screenclip:"); break;                 // recorte de pantalla
+                        case 1: Abrir("explorer.exe"); break;                    // archivos
+                        case 2: Abrir("calc.exe"); break;                        // calculadora
+                        case 3: Teclas.Win(0x4E); break;                         // notificaciones (Win+N)
+                        case 4: Abrir("ms-settings:"); break;                    // configuración
+                        case 5: try { LockWorkStation(); } catch { } break;      // bloquear
+                    }
+                });
                 return true;
             }
             return false;
@@ -2785,6 +2989,7 @@ namespace BarraIOS
         {
             base.OnMouseUp(e);
             arrastre = 0;
+            Soltar();
             if (e.Button == MouseButtons.Right)
             {
                 PointF p = new PointF(e.X - desplazamiento, e.Y);
@@ -3371,6 +3576,14 @@ namespace BarraIOS
         void Encima(object sender, EventArgs e)
         {
             AutoOcultar();
+            // Con el aviso de canción nueva en pantalla, pasar el cursor encima abre el notch enseguida
+            // (no hay que esperar a que termine la animación para, por ejemplo, bajar el volumen)
+            if (E.Notch && isla.ModoActual == Isla.Modo.Aviso && isla.Contiene(Cursor.Position)
+                && !menu.Visible && !pantallaCompleta && (Control.MouseButtons & MouseButtons.Right) == 0)
+            {
+                if (++ticksEncima >= 2) { ticksEncima = 0; isla.Abrir(); }
+                return;
+            }
             bool sobre = IslaPantalla.Contains(Cursor.Position) && !isla.Escondida;
             if (!sobre) esperarSalida = false;
             if (E.Notch && sobre && !esperarSalida && !menu.Visible && !isla.Abierta && !pantallaCompleta
