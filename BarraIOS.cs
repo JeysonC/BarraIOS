@@ -669,6 +669,40 @@ namespace BarraIOS
             }
         }
 
+        public class Lugar
+        {
+            public string Nombre, Region, Pais; public double Lat, Lon;
+            public override string ToString()
+            {
+                string r = Nombre;
+                if (!string.IsNullOrEmpty(Region) && Region != Nombre) r += ", " + Region;
+                if (!string.IsNullOrEmpty(Pais)) r += " — " + Pais;
+                return r;
+            }
+        }
+
+        // Busca ciudades por nombre (Open-Meteo): devuelve hasta 10 coincidencias
+        public static List<Lugar> Buscar(string texto)
+        {
+            List<Lugar> res = new List<Lugar>();
+            string j = Bajar("https://geocoding-api.open-meteo.com/v1/search?count=10&language=es&name=" + Uri.EscapeDataString(texto));
+            int i = j.IndexOf("\"results\"", StringComparison.Ordinal);
+            if (i < 0) return res;
+            foreach (Match m in Regex.Matches(j.Substring(i), "\\{[^{}]*\\}"))
+            {
+                string o = m.Value;
+                try
+                {
+                    Lugar l = new Lugar();
+                    l.Nombre = Txt(o, "name"); l.Region = Txt(o, "admin1"); l.Pais = Txt(o, "country");
+                    l.Lat = Num(o, "latitude"); l.Lon = Num(o, "longitude");
+                    if (l.Nombre.Length > 0) res.Add(l);
+                }
+                catch { }
+            }
+            return res;
+        }
+
         static double Num(string json, string campo)
         {
             Match m = Regex.Match(json, "\"" + campo + "\":\\[?(-?[0-9.]+)");
@@ -686,8 +720,16 @@ namespace BarraIOS
         static bool Actualizar()
         {
             string ciudad = Config.LeerTexto("Ciudad");
+            string coord = Config.LeerTexto("CiudadCoord");
             double lat, lon; string nombre;
-            if (string.IsNullOrEmpty(ciudad))
+            string[] lc = string.IsNullOrEmpty(coord) ? new string[0] : coord.Split(';');
+            if (!string.IsNullOrEmpty(ciudad) && lc.Length == 2 &&
+                double.TryParse(lc[0], NumberStyles.Float, CultureInfo.InvariantCulture, out lat) &&
+                double.TryParse(lc[1], NumberStyles.Float, CultureInfo.InvariantCulture, out lon))
+            {
+                nombre = ciudad; // elegida de la lista: se usan sus coordenadas exactas
+            }
+            else if (string.IsNullOrEmpty(ciudad))
             {
                 // Ubicación aproximada por internet
                 string j = Bajar("http://ip-api.com/json/?fields=status,lat,lon,city");
@@ -1036,17 +1078,37 @@ namespace BarraIOS
             Valor = v; objetivo = v; ev.Set();
         }
 
+        static uint[] minimos = new uint[0], maximos = new uint[0];
+        static readonly System.Diagnostics.Stopwatch desdeOrden = System.Diagnostics.Stopwatch.StartNew();
+        const int ESPACIO_DDC = 60;     // ms mínimos entre órdenes al monitor (si llegan más seguidas, algunos las ignoran)
+
         static void Bucle()
         {
             try { Detectar(); } catch { }
+            int aplicado = -1, verificar = 0;
             while (Soportado)
             {
-                bool senal = ev.WaitOne(30000);
+                // Tras un cambio se revisa al poco tiempo que el monitor de verdad lo haya aplicado
+                bool senal = ev.WaitOne(verificar > 0 ? 400 : 30000);
                 try
                 {
                     int o = objetivo; objetivo = -1;
-                    if (o >= 0) Aplicar(o);
-                    else if (!senal) { int v = Leer(); if (v >= 0) Valor = v; }
+                    if (o >= 0)
+                    {
+                        // Solo se aplica el último valor pedido (al arrastrar llegan muchos): nunca se acumulan
+                        int falta = ESPACIO_DDC - (int)desdeOrden.ElapsedMilliseconds;
+                        if (modo == 2 && falta > 0) Thread.Sleep(falta);
+                        int masNuevo = objetivo; if (masNuevo >= 0) { objetivo = -1; o = masNuevo; }
+                        Aplicar(o);
+                        aplicado = o; verificar = 3;
+                    }
+                    else if (verificar > 0 && aplicado >= 0)
+                    {
+                        int v = Leer();
+                        if (v >= 0 && Math.Abs(v - aplicado) > 1) { Aplicar(aplicado); verificar--; } // no se aplicó: se reintenta
+                        else verificar = 0;
+                    }
+                    else if (!senal) { int v = Leer(); if (v >= 0) Valor = v; } // cambios hechos desde los botones del monitor
                 }
                 catch { }
             }
@@ -1059,6 +1121,7 @@ namespace BarraIOS
             if (v >= 0) { modo = 1; Valor = v; Soportado = true; return; }
 
             System.Collections.Generic.List<IntPtr> lista = new System.Collections.Generic.List<IntPtr>();
+            System.Collections.Generic.List<uint> mins = new System.Collections.Generic.List<uint>(), maxs = new System.Collections.Generic.List<uint>();
             foreach (Screen sc in Screen.AllScreens)
             {
                 PUNTO p; p.x = sc.Bounds.X + sc.Bounds.Width / 2; p.y = sc.Bounds.Y + sc.Bounds.Height / 2;
@@ -1070,10 +1133,10 @@ namespace BarraIOS
                 foreach (PHYSICAL_MONITOR pm in arr)
                 {
                     uint mn, cur, mx;
-                    if (GetMonitorBrightness(pm.h, out mn, out cur, out mx) && mx > mn) lista.Add(pm.h);
+                    if (GetMonitorBrightness(pm.h, out mn, out cur, out mx) && mx > mn) { lista.Add(pm.h); mins.Add(mn); maxs.Add(mx); }
                 }
             }
-            monitores = lista.ToArray();
+            monitores = lista.ToArray(); minimos = mins.ToArray(); maximos = maxs.ToArray();
             if (monitores.Length > 0)
             {
                 modo = 2;
@@ -1097,12 +1160,21 @@ namespace BarraIOS
         static void Aplicar(int v)
         {
             if (modo == 1) { FijarWmi(v); return; }
-            foreach (IntPtr h in monitores)
+            bool fallo = false;
+            for (int i = 0; i < monitores.Length; i++)
             {
-                uint mn, cur, mx;
-                if (GetMonitorBrightness(h, out mn, out cur, out mx) && mx > mn)
-                    SetMonitorBrightness(h, (uint)(mn + (mx - mn) * v / 100));
+                // El rango del monitor se guardó al detectarlo: ya no se pregunta antes de cada cambio (era lo que demoraba)
+                uint mn = minimos[i], mx = maximos[i];
+                uint val = (uint)(mn + (mx - mn) * v / 100);
+                if (!SetMonitorBrightness(monitores[i], val))
+                {
+                    Thread.Sleep(ESPACIO_DDC);
+                    if (!SetMonitorBrightness(monitores[i], val)) fallo = true;
+                }
+                desdeOrden.Restart();
             }
+            // Tras suspender o reconectar el monitor, sus "manijas" dejan de servir: se vuelve a detectar
+            if (fallo) { try { Detectar(); } catch { } }
         }
 
         static int LeerWmi()
@@ -2775,6 +2847,112 @@ namespace BarraIOS
     // =====================================================================
     //  Diálogo para escribir la ciudad
     // =====================================================================
+    // =====================================================================
+    //  Elegir la ciudad del clima: se escribe y se elige de una lista
+    //  (así no hay confusiones entre ciudades con nombres parecidos)
+    // =====================================================================
+    class CiudadDialogo : Form
+    {
+        readonly TextBox caja = new TextBox();
+        readonly ListBox lista = new ListBox();
+        readonly Label estado = new Label();
+        readonly Button ok = new Button();
+        readonly System.Windows.Forms.Timer espera = new System.Windows.Forms.Timer();
+        int pedido; // para descartar respuestas de búsquedas viejas
+        public Clima.Lugar Elegido { get; private set; }
+
+        public CiudadDialogo(string actual)
+        {
+            float s = E.S;
+            Text = "Ciudad del clima";
+            Font = new Font("Segoe UI", 9.5f);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            ClientSize = new Size((int)(400 * s), (int)(330 * s));
+
+            Label l = new Label();
+            l.Text = "Escribe tu ciudad y elígela de la lista.";
+            l.AutoSize = false;
+            l.SetBounds((int)(14 * s), (int)(12 * s), (int)(372 * s), (int)(20 * s));
+            caja.Text = actual ?? "";
+            caja.SetBounds((int)(14 * s), (int)(36 * s), (int)(372 * s), (int)(26 * s));
+            lista.SetBounds((int)(14 * s), (int)(70 * s), (int)(372 * s), (int)(184 * s));
+            lista.IntegralHeight = false;
+            estado.AutoSize = false; estado.ForeColor = SystemColors.GrayText;
+            estado.SetBounds((int)(14 * s), (int)(258 * s), (int)(372 * s), (int)(20 * s));
+
+            Button auto = new Button();
+            auto.Text = "Detectar automáticamente";
+            auto.SetBounds((int)(14 * s), (int)(288 * s), (int)(170 * s), (int)(30 * s));
+            auto.Click += delegate { Elegido = null; DialogResult = DialogResult.OK; Close(); };
+            ok.Text = "Guardar";
+            ok.SetBounds((int)(206 * s), (int)(288 * s), (int)(86 * s), (int)(30 * s));
+            ok.Enabled = false;
+            ok.Click += delegate { Confirmar(); };
+            Button no = new Button();
+            no.Text = "Cancelar"; no.DialogResult = DialogResult.Cancel;
+            no.SetBounds((int)(300 * s), (int)(288 * s), (int)(86 * s), (int)(30 * s));
+            Controls.AddRange(new Control[] { l, caja, lista, estado, auto, ok, no });
+            CancelButton = no;
+
+            espera.Interval = 350; // se busca cuando dejas de escribir un momento
+            espera.Tick += delegate { espera.Stop(); Buscar(); };
+            caja.TextChanged += delegate { espera.Stop(); espera.Start(); };
+            caja.KeyDown += (o, e) =>
+            {
+                if (e.KeyCode == Keys.Down && lista.Items.Count > 0) { lista.Focus(); if (lista.SelectedIndex < 0) lista.SelectedIndex = 0; e.Handled = true; }
+                else if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; if (lista.Items.Count > 0) { if (lista.SelectedIndex < 0) lista.SelectedIndex = 0; Confirmar(); } else Buscar(); }
+            };
+            lista.SelectedIndexChanged += delegate { ok.Enabled = lista.SelectedItem != null; };
+            lista.DoubleClick += delegate { Confirmar(); };
+            lista.KeyDown += (o, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Confirmar(); } };
+            if (caja.Text.Trim().Length >= 2) Shown += delegate { caja.SelectAll(); Buscar(); };
+        }
+
+        void Confirmar()
+        {
+            Clima.Lugar l = lista.SelectedItem as Clima.Lugar;
+            if (l == null) return;
+            Elegido = l;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        void Buscar()
+        {
+            string t = caja.Text.Trim();
+            int n = ++pedido;
+            if (t.Length < 2) { lista.Items.Clear(); estado.Text = ""; ok.Enabled = false; return; }
+            estado.Text = "Buscando…";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<Clima.Lugar> r = null; bool error = false;
+                try { r = Clima.Buscar(t); } catch { error = true; }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (n != pedido || IsDisposed) return;
+                        lista.BeginUpdate();
+                        lista.Items.Clear();
+                        if (r != null) foreach (Clima.Lugar l in r) lista.Items.Add(l);
+                        lista.EndUpdate();
+                        if (lista.Items.Count > 0) lista.SelectedIndex = 0;
+                        ok.Enabled = lista.SelectedItem != null;
+                        estado.Text = error ? "Sin conexión: revisa tu internet e inténtalo de nuevo."
+                                    : lista.Items.Count == 0 ? "No encontré \"" + t + "\". Prueba con otro nombre."
+                                    : "";
+                    });
+                }
+                catch { }
+            });
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e) { espera.Stop(); espera.Dispose(); base.OnFormClosed(e); }
+    }
+
     class Pregunta : Form
     {
         readonly TextBox caja;
@@ -3678,11 +3856,20 @@ namespace BarraIOS
 
         void PedirCiudad()
         {
-            using (Pregunta p = new Pregunta("Clima", "Escribe tu ciudad (ej. Lima, Bogotá, Monterrey).\nDéjalo vacío para detectarla automáticamente.", Config.LeerTexto("Ciudad")))
+            using (CiudadDialogo p = new CiudadDialogo(Config.LeerTexto("Ciudad")))
             {
                 if (p.ShowDialog() != DialogResult.OK) return;
-                Config.GuardarTexto("Ciudad", p.Valor);
-                lock (E.L) { E.HayClima = false; E.ClimaError = ""; E.Ciudad = p.Valor; }
+                if (p.Elegido == null)
+                {
+                    // Detectar automáticamente por internet
+                    Config.GuardarTexto("Ciudad", ""); Config.GuardarTexto("CiudadCoord", "");
+                }
+                else
+                {
+                    Config.GuardarTexto("Ciudad", p.Elegido.Nombre);
+                    Config.GuardarTexto("CiudadCoord", p.Elegido.Lat.ToString(CultureInfo.InvariantCulture) + ";" + p.Elegido.Lon.ToString(CultureInfo.InvariantCulture));
+                }
+                lock (E.L) { E.HayClima = false; E.ClimaError = ""; E.Ciudad = p.Elegido != null ? p.Elegido.Nombre : ""; }
                 Clima.Refrescar();
                 Invalidate();
             }
