@@ -105,7 +105,7 @@ En la cabecera del panel: clima, fecha, conexión, uso de **CPU** y **RAM**, bat
 
 ## El dock
 
-Clic derecho en el notch → **Mostrar el dock**.
+Viene activado desde la instalación y oculta la barra de tareas de Windows. Para quitarlo o volver a mostrarlo: clic derecho en el notch → Mostrar el dock (al quitarlo, la barra de Windows vuelve).
 
 ### Apps
 - **Anclar / desanclar:** clic derecho en un icono → *Anclar al dock* o *Desanclar del dock*.
