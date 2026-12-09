@@ -21,7 +21,8 @@ namespace BarraIOS
         public Bitmap Icono;
         public bool Fijada, Inicio;
         public readonly List<IntPtr> Ventanas = new List<IntPtr>();
-        public bool Activa, Atencion;   // app en primer plano / pide atención (como el naranja de Windows)
+        public bool Activa, Atencion;
+        public DateTime LanzadaEn = DateTime.MinValue; // abierta desde el dock   // app en primer plano / pide atención (como el naranja de Windows)
         public float Raya, VRaya;       // indicador: 0 = punto, 1 = rayita de app activa (animado)
         public float Escala = 1, VEscala, X, XA = -1, VX, DX; // DX = posición dibujada (con separación)
         public float PL = float.NaN, PR = float.NaN, PT = float.NaN, PB = float.NaN; // bordes en píxeles enteros (con histéresis)
@@ -751,7 +752,7 @@ namespace BarraIOS
 
             refresco = new System.Windows.Forms.Timer();
             refresco.Interval = 1000;
-            refresco.Tick += delegate { RevisarPantallaCompleta(); Refrescar(false); ultimoFg = new IntPtr(-1); SincronizarAnimacion(); Vigilar(); };
+            refresco.Tick += delegate { RevisarPantallaCompleta(); Refrescar(false); ultimoFg = new IntPtr(-1); LimpiarAtencion(); SincronizarAnimacion(); Vigilar(); };
             vistas = new Vistas();
             vistas.Elegir = delegate (IntPtr h) { OcultarVistas(); Activar(h); };
             vistas.DockHandle = Handle;
@@ -998,11 +999,21 @@ namespace BarraIOS
             return null;
         }
 
+        // Una app cerrada no puede seguir pidiendo atención
+        void LimpiarAtencion()
+        {
+            bool cambio = false;
+            foreach (AppDock a in v.todos)
+                if (a.Atencion && a.Ventanas.Count == 0) { a.Atencion = false; cambio = true; }
+            if (cambio) Animacion();
+        }
+
         void PedirAtencion(IntPtr h)
         {
             AppDock a = AppDeVentana(h);
             if (a == null) { Refrescar(false); a = AppDeVentana(h); }
             if (a == null || a.Activa || a.Atencion) return;
+            if ((DateTime.Now - a.LanzadaEn).TotalSeconds < 8) return; // recién abierta: es el parpadeo de arranque, no un aviso
             a.Atencion = true;
             a.VEscala -= 3f; // pequeño salto para que se note
             Animacion();
@@ -1718,7 +1729,7 @@ namespace BarraIOS
 
         // ===== REGISTRO TEMPORAL DEL RATÓN (diagnóstico de clics simulados) =====
         // Archivo: %LOCALAPPDATA%\BarraIOS\dock-raton.txt (se guardan las últimas ~400 líneas)
-        const bool REGISTRO_RATON = true;
+        const bool REGISTRO_RATON = false; // registro temporal apagado (escribía el archivo en cada movimiento del ratón)
         static readonly List<string> regRaton = new List<string>();
         static readonly Stopwatch relojReg = Stopwatch.StartNew();
         void Reg(string evento, Point loc, MouseButtons boton)
@@ -1844,6 +1855,12 @@ namespace BarraIOS
             bool estaba = vistas.Visible;
             vistas.Ocultar();
             if (v.sinTip) { v.sinTip = false; if (estaba) Animacion(); }
+            // El cursor estaba sobre las miniaturas (fuera del dock): Windows no avisa al dock de que
+            // el ratón "salió", así que el icono se quedaba agrandado. Se suelta aquí.
+            if (estaba && !v.arrastrando && v.dentro && !v.ZonaRaton().Contains(PointToClient(Cursor.Position)))
+            {
+                v.dentro = false; v.hover = null; Animacion();
+            }
         }
 
         void VigilarVistas()
@@ -1934,6 +1951,7 @@ namespace BarraIOS
         static void Lanzar(AppDock a, bool admin)
         {
             if (a.Ruta.Length == 0) return;
+            a.LanzadaEn = DateTime.Now;
             if (EsShell(a.Ruta))
             {
                 try { Process.Start("explorer.exe", "\"" + a.Ruta + "\""); } catch { }
