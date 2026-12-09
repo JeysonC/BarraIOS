@@ -1060,6 +1060,14 @@ namespace BarraIOS
 
         protected override void WndProc(ref Message m)
         {
+            // registro temporal: mensajes crudos del ratón que llegan a la ventana del dock
+            if (REGISTRO_RATON && (m.Msg == 0x201 || m.Msg == 0x202 || m.Msg == 0x21 || m.Msg == 0x215 || m.Msg == 0x2A3 || m.Msg == 0x204 || m.Msg == 0x205))
+            {
+                string n = m.Msg == 0x201 ? "WM_LDOWN" : m.Msg == 0x202 ? "WM_LUP" : m.Msg == 0x21 ? "WM_MACTIV" : m.Msg == 0x215 ? "WM_CAPTCHG" : m.Msg == 0x2A3 ? "WM_MLEAVE" : m.Msg == 0x204 ? "WM_RDOWN" : "WM_RUP";
+                int lp = (int)(m.LParam.ToInt64() & 0xFFFFFFFF);
+                Point pt = (m.Msg == 0x201 || m.Msg == 0x202 || m.Msg == 0x204 || m.Msg == 0x205) ? new Point((short)(lp & 0xFFFF), (short)(lp >> 16)) : PointToClient(Cursor.Position);
+                Reg(n, pt, MouseButtons.None);
+            }
             if (msgShell != 0 && m.Msg == msgShell && m.WParam.ToInt64() == 0x8006) // HSHELL_FLASH: una ventana pide atención
             {
                 PedirAtencion(m.LParam);
@@ -1683,6 +1691,7 @@ namespace BarraIOS
         // ---------- Ratón ----------
         protected override void OnMouseMove(MouseEventArgs e)
         {
+            Reg("MOVE", e.Location, e.Button);
             base.OnMouseMove(e);
             v.Entrar(e.X);
             v.raton = e.Location;
@@ -1707,8 +1716,38 @@ namespace BarraIOS
             Animacion();
         }
 
+        // ===== REGISTRO TEMPORAL DEL RATÓN (diagnóstico de clics simulados) =====
+        // Archivo: %LOCALAPPDATA%\BarraIOS\dock-raton.txt (se guardan las últimas ~400 líneas)
+        const bool REGISTRO_RATON = true;
+        static readonly List<string> regRaton = new List<string>();
+        static readonly Stopwatch relojReg = Stopwatch.StartNew();
+        void Reg(string evento, Point loc, MouseButtons boton)
+        {
+            if (!REGISTRO_RATON) return;
+            try
+            {
+                Point cur = Cursor.Position, cli = PointToClient(cur);
+                AppDock b = v.Buscar(loc);
+                string linea = string.Format("{0,8}ms {1,-10} e={2},{3} btn={4} cursor={5},{6} cliente={7},{8} dentro={9} zona={10} pill=[{11:0},{12:0} {13:0}x{14:0}] presionado={15} buscar={16} arrastrando={17} fg={18}",
+                    relojReg.ElapsedMilliseconds, evento, loc.X, loc.Y, boton, cur.X, cur.Y, cli.X, cli.Y, v.dentro,
+                    v.ZonaRaton().Contains(loc), v.pill.X, v.pill.Y, v.pill.Width, v.pill.Height,
+                    v.presionado == null ? "null" : v.presionado.Nombre, b == null ? "null" : b.Nombre, v.arrastrando,
+                    ProgramaDe(GetForegroundWindow()));
+                lock (regRaton)
+                {
+                    regRaton.Add(linea);
+                    if (regRaton.Count > 400) regRaton.RemoveRange(0, 100);
+                    string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BarraIOS");
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllLines(Path.Combine(dir, "dock-raton.txt"), regRaton.ToArray());
+                }
+            }
+            catch { }
+        }
+
         protected override void OnMouseLeave(EventArgs e)
         {
+            Reg("LEAVE", PointToClient(Cursor.Position), MouseButtons.None);
             base.OnMouseLeave(e);
             if (v.arrastrando) return;
             if (v.ZonaRaton().Contains(PointToClient(Cursor.Position))) return; // sigue encima: no es una salida real
@@ -1720,14 +1759,17 @@ namespace BarraIOS
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
+            Reg("DOWN", e.Location, e.Button);
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
             v.presionado = v.Buscar(e.Location);
             inicioArrastre = e.Location;
+            Reg("DOWN-fin", e.Location, e.Button);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            Reg("UP", e.Location, e.Button);
             base.OnMouseUp(e);
             if (e.Button == MouseButtons.Right) { MostrarMenu(v.Buscar(e.Location), e.Location); return; }
             if (e.Button == MouseButtons.Middle)
@@ -1747,6 +1789,7 @@ namespace BarraIOS
             else
             {
                 AppDock a = v.Buscar(e.Location);
+                Reg(a != null && a == v.presionado ? "UP->CLIC" : "UP-sinclic", e.Location, e.Button);
                 if (a != null && a == v.presionado) Clic(a);
             }
             v.presionado = null;
