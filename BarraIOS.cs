@@ -29,6 +29,8 @@ namespace BarraIOS
     static class Program
     {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr valor);
+        [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int valor);
 
 #if !PREVIEW
         [STAThread]
@@ -38,7 +40,12 @@ namespace BarraIOS
             using (Mutex m = new Mutex(true, "BarraIOS_InstanciaUnica", out creado))
             {
                 if (!creado) return; // ya esta abierta
-                try { SetProcessDPIAware(); } catch { }
+                // Consciente del DPI de CADA monitor. Antes solo del principal: al extender a otra pantalla con
+                // otra escala, Windows estiraba el notch como una imagen (se veía grande y corrido a la mitad)
+                bool dpiOk = false;
+                try { dpiOk = SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }      // por monitor v2 (Windows 10 1703+)
+                if (!dpiOk) try { dpiOk = SetProcessDpiAwareness(2) == 0; } catch { }        // por monitor (Windows 8.1+)
+                if (!dpiOk) try { SetProcessDPIAware(); } catch { }
                 try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { } // TLS 1.2
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -106,6 +113,23 @@ namespace BarraIOS
         public static readonly object L = new object();
         public static float S = 1f;     // escala del notch (DPI × tamaño elegido para el notch)
         public static float Dpi = 1f;   // solo la escala de la pantalla: para el dock y los menús
+
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(System.Drawing.Point p, int flags);
+        [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr mon, int tipo, out uint dpiX, out uint dpiY);
+
+        // Escala de la pantalla principal (100 % = 1, 125 % = 1.25…), leída del monitor y no del sistema
+        public static float DpiPrincipal()
+        {
+            try
+            {
+                Rectangle b = Screen.PrimaryScreen.Bounds;
+                IntPtr mon = MonitorFromPoint(new System.Drawing.Point(b.Left + b.Width / 2, b.Top + b.Height / 2), 1);
+                uint dx, dy;
+                if (GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx > 0) return dx / 96f;
+            }
+            catch { }
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f;
+        }
 
         // Música
         public static bool MediosOk, HayMusica, Sonando;
@@ -221,6 +245,120 @@ namespace BarraIOS
     // =====================================================================
     //  Volumen y medidor de audio (Core Audio por COM)
     // =====================================================================
+    // =====================================================================
+    //  Salidas de audio: lista los dispositivos y cambia el predeterminado
+    //  (usa la misma interfaz interna de Windows que apps como SoundSwitch)
+    // =====================================================================
+    static class SalidaAudio
+    {
+        public class Dispositivo { public string Id, Nombre; }
+
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class EnumeradorCom { }
+
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IEnumerador
+        {
+            [PreserveSig] int EnumAudioEndpoints(int flujo, int estado, out IColeccion devs);
+            [PreserveSig] int GetDefaultAudioEndpoint(int flujo, int rol, out IDispositivo dev);
+        }
+
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IColeccion
+        {
+            [PreserveSig] int GetCount(out uint n);
+            [PreserveSig] int Item(uint i, out IDispositivo dev);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDispositivo
+        {
+            [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, out IntPtr o);
+            [PreserveSig] int OpenPropertyStore(int acceso, out IPropiedades ps);
+            [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct CLAVE { public Guid fmt; public int pid; }
+        [StructLayout(LayoutKind.Sequential)] struct VALOR { public short vt, r1, r2, r3; public IntPtr p, p2; }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropiedades
+        {
+            [PreserveSig] int GetCount(out uint n);
+            [PreserveSig] int GetAt(uint i, out CLAVE k);
+            [PreserveSig] int GetValue(ref CLAVE k, out VALOR v);
+        }
+
+        // IPolicyConfig (no documentada): solo se usa SetDefaultEndpoint; los demás métodos ocupan su lugar en la tabla
+        [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] class PoliticaCom { }
+        [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPolitica
+        {
+            [PreserveSig] int GetMixFormat(); [PreserveSig] int GetDeviceFormat(); [PreserveSig] int ResetDeviceFormat();
+            [PreserveSig] int SetDeviceFormat(); [PreserveSig] int GetProcessingPeriod(); [PreserveSig] int SetProcessingPeriod();
+            [PreserveSig] int GetShareMode(); [PreserveSig] int SetShareMode(); [PreserveSig] int GetPropertyValue();
+            [PreserveSig] int SetPropertyValue();
+            [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int rol);
+        }
+
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref VALOR v);
+
+        public static List<Dispositivo> Listar()
+        {
+            List<Dispositivo> l = new List<Dispositivo>();
+            try
+            {
+                IEnumerador en = (IEnumerador)new EnumeradorCom();
+                IColeccion col;
+                if (en.EnumAudioEndpoints(0, 1, out col) != 0 || col == null) return l; // salida, solo activos
+                uint n; col.GetCount(out n);
+                CLAVE nombre = new CLAVE { fmt = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 }; // nombre amigable
+                for (uint i = 0; i < n; i++)
+                {
+                    IDispositivo d;
+                    if (col.Item(i, out d) != 0 || d == null) continue;
+                    Dispositivo x = new Dispositivo();
+                    d.GetId(out x.Id);
+                    IPropiedades ps;
+                    if (d.OpenPropertyStore(0, out ps) == 0 && ps != null)
+                    {
+                        VALOR v;
+                        if (ps.GetValue(ref nombre, out v) == 0)
+                        {
+                            if (v.vt == 31 && v.p != IntPtr.Zero) x.Nombre = Marshal.PtrToStringUni(v.p);
+                            PropVariantClear(ref v);
+                        }
+                    }
+                    if (string.IsNullOrEmpty(x.Nombre)) x.Nombre = "Dispositivo de audio";
+                    l.Add(x);
+                }
+            }
+            catch { }
+            return l;
+        }
+
+        public static string Actual()
+        {
+            try
+            {
+                IEnumerador en = (IEnumerador)new EnumeradorCom();
+                IDispositivo d; string id;
+                if (en.GetDefaultAudioEndpoint(0, 1, out d) == 0 && d != null && d.GetId(out id) == 0) return id;
+            }
+            catch { }
+            return "";
+        }
+
+        public static void Elegir(string id)
+        {
+            try
+            {
+                IPolitica pol = (IPolitica)new PoliticaCom();
+                for (int rol = 0; rol < 3; rol++) pol.SetDefaultEndpoint(id, rol); // consola, multimedia y comunicaciones
+            }
+            catch { }
+        }
+    }
+
     class Audio
     {
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCom { }
@@ -1694,7 +1832,7 @@ namespace BarraIOS
     {
         public readonly float s;
         public readonly Font fHora, fChica, fTitulo, fTexto, fPeq, fPeqB, fTemp, fCal, fCalB, fMini, fCrono;
-        public RectangleF bPrev, bPlay, bNext, sVol, bMute, sBri, cClima, cCal, bBandeja;
+        public RectangleF bPrev, bPlay, bNext, sVol, bMute, sBri, cClima, cCal, bBandeja, bSalida;
         // Pestañas: 0 = Inicio, 1 = Trabajo
         public int Pestana;
         public RectangleF segInicio, segTrabajo, segControl, bCrono, bStop, cProyecto, bRegistro;
@@ -2202,6 +2340,7 @@ namespace BarraIOS
         public void Abierto(Graphics g, float W, float H)
         {
             float P = 18 * s, x0 = P, cw = W - 2 * P, y = P;
+            bSalida = RectangleF.Empty; // solo existe en las pestañas que muestran el volumen
             if (E.Notch) { Cabecera(g, x0, y - 6 * s, cw); y += 32 * s; }
             Segmento(g, x0, y, cw);
             y += 42 * s;
@@ -2283,11 +2422,20 @@ namespace BarraIOS
                 v = Math.Max(0, Brillo.Valor) / 100f;
                 D.Sol(g, x0 + 13 * s, cy, 21 * s, Color.White, s);
             }
-            RectangleF pista = new RectangleF(x0 + 38 * s, y + 3 * s, cw - 38 * s - 50 * s, h - 6 * s);
+            // a la derecha queda el porcentaje y el botón de salida de audio (en el brillo, el mismo hueco, para que se alineen)
+            float boton = 30 * s, porc = 46 * s;
+            RectangleF pista = new RectangleF(x0 + 38 * s, y + 3 * s, cw - 38 * s - porc - boton - 6 * s, h - 6 * s);
             D.Llenar(g, Col.Pista, pista, pista.Height / 2);
             if (v > 0) D.Llenar(g, Color.White, new RectangleF(pista.X, pista.Y, Math.Max(pista.Height, pista.Width * v), pista.Height), pista.Height / 2);
             string txt = (volumen && E.Volumen < 0) ? "--" : (int)Math.Round(v * 100) + "%";
-            D.Texto(g, txt, fTexto, Col.Gris, new RectangleF(pista.Right, y, 50 * s, h), StringAlignment.Far, StringAlignment.Center);
+            D.Texto(g, txt, fTexto, Col.Gris, new RectangleF(pista.Right, y, porc, h), StringAlignment.Far, StringAlignment.Center);
+            if (volumen)
+            {
+                // Botón "Seleccionar una salida de sonido" (como en la Configuración rápida de Windows)
+                bSalida = new RectangleF(x0 + cw - boton, y, boton, h);
+                if (bSalida.Contains(Raton)) D.Llenar(g, Color.FromArgb(60, 60, 64), bSalida, 8 * s);
+                GlifoCentrado(g, "\uE7F5", fGlifo, Color.White, bSalida);
+            }
             return pista;
         }
 
@@ -2591,7 +2739,7 @@ namespace BarraIOS
             DateTime ahora = DateTime.Now;
             Point m = Cursor.Position;
             bool dentro = new RectangleF(x, y, w, h).Contains(m) || barra.IslaPantalla.Contains(m);
-            if (dentro || arrastre != 0 || (menuVol != null && menuVol.Visible)) ultimoDentro = ahora;
+            if (dentro || arrastre != 0 || MenuAbierto) ultimoDentro = ahora;
             // Clic afuera del notch abierto: se cierra al instante (sin esperar la pausa al alejar el cursor)
             bool boton = (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0 || (GetAsyncKeyState(0x04) & 0x8000) != 0;
             bool clicNuevo = boton && !botonAntes;
@@ -2711,7 +2859,17 @@ namespace BarraIOS
                     }
                 }
                 desplazamiento = off;
-                Subir(bmp, (int)Math.Round(x) - off, (int)Math.Round(y));
+                // Lo que sube por encima del borde de esta pantalla se recorta: si hay otra pantalla arriba
+                // (p. ej. un televisor), el notch escondido ya no asoma en ella
+                int xi = (int)Math.Round(x) - off, yi = (int)Math.Round(y);
+                int tope = Screen.FromRectangle(barra.IslaPantalla).Bounds.Top;
+                if (yi >= tope) Subir(bmp, xi, yi);
+                else
+                {
+                    int corte = tope - yi;
+                    if (corte >= ih) using (Bitmap vacio = new Bitmap(2, 2, PixelFormat.Format32bppArgb)) Subir(vacio, xi, tope);
+                    else using (Bitmap parte = bmp.Clone(new Rectangle(0, corte, bw, ih - corte), bmp.PixelFormat)) Subir(parte, xi, tope);
+                }
             }
         }
 
@@ -2737,7 +2895,7 @@ namespace BarraIOS
 
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr despues, int x, int y, int cx, int cy, uint flags);
 
-        public bool MenuAbierto { get { return menuVol != null && menuVol.Visible; } }
+        public bool MenuAbierto { get { return (menuVol != null && menuVol.Visible) || (menuSal != null && menuSal.Visible); } }
 
         // Se asegura de que el notch siga por encima de todo (y su vidrio, justo debajo de él)
         public void SiempreEncima()
@@ -2865,7 +3023,7 @@ namespace BarraIOS
 
             // Efecto de presionar en los botones del notch
             RectangleF boton = RectangleF.Empty;
-            foreach (RectangleF r in new RectangleF[] { pin.bPlay, pin.bPrev, pin.bNext, pin.bMute, pin.bBandeja })
+            foreach (RectangleF r in new RectangleF[] { pin.bPlay, pin.bPrev, pin.bNext, pin.bMute, pin.bBandeja, pin.bSalida })
                 if (!r.IsEmpty && r.Contains(p)) { boton = r; break; }
             if (boton.IsEmpty && pin.Pestana == 2)
             {
@@ -2888,6 +3046,13 @@ namespace BarraIOS
             }
             else if (pin.bPrev.Contains(p)) Medios.Ordenar(1);
             else if (pin.bNext.Contains(p)) Medios.Ordenar(2);
+            else if (pin.bSalida.Contains(p))
+            {
+                // debajo del botón, alineado a su derecha
+                Point pt = PointToScreen(new Point((int)(pin.bSalida.Right + desplazamiento), (int)pin.bSalida.Bottom + 4));
+                MenuSalida(new Point(pt.X - (int)(230 * s), pt.Y));
+                return;
+            }
             else if (pin.bMute.Contains(p)) barra.AlternarMudo();
             else if (pin.sVol.Contains(p)) { arrastre = 1; Arrastrar(p); }
             else if (!pin.sBri.IsEmpty && pin.sBri.Contains(p)) { arrastre = 2; Arrastrar(p); }
@@ -3011,6 +3176,38 @@ namespace BarraIOS
 
         // ---------- Menú del volumen (mismas opciones que el icono de volumen de Windows) ----------
         ContextMenuStrip menuVol;
+
+        // Lista de salidas de audio (bocinas, audífonos, monitor…) para cambiar con un clic
+        ContextMenuStrip menuSal;
+        void MenuSalida(Point donde)
+        {
+            if (menuSal == null)
+            {
+                menuSal = new ContextMenuStrip();
+                menuSal.Closed += delegate { ultimoDentro = DateTime.Now; RenderCache(); Pintar(); };
+            }
+            menuSal.Items.Clear();
+            ToolStripMenuItem tit = new ToolStripMenuItem("Dispositivo de salida");
+            tit.Enabled = false;
+            menuSal.Items.Add(tit);
+            List<SalidaAudio.Dispositivo> lista = SalidaAudio.Listar();
+            string actual = SalidaAudio.Actual();
+            foreach (SalidaAudio.Dispositivo d in lista)
+            {
+                ToolStripMenuItem it = new ToolStripMenuItem(d.Nombre);
+                it.Checked = d.Id == actual;
+                string id = d.Id;
+                it.Click += delegate { SalidaAudio.Elegir(id); };
+                menuSal.Items.Add(it);
+            }
+            if (lista.Count == 0) { ToolStripMenuItem n = new ToolStripMenuItem("No se encontraron salidas de audio"); n.Enabled = false; menuSal.Items.Add(n); }
+            menuSal.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem mas = new ToolStripMenuItem("Más opciones de configuración del volumen");
+            mas.Click += delegate { Cambiar(Modo.Oculto); Abrir("ms-settings:sound"); };
+            menuSal.Items.Add(mas);
+            MenuW11.Aplicar(menuSal);
+            menuSal.Show(donde);
+        }
 
         void MenuVolumen()
         {
@@ -3310,7 +3507,7 @@ namespace BarraIOS
 
         public Barra()
         {
-            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) s = g.DpiX / 96f;
+            s = E.DpiPrincipal();
             E.Dpi = s; // el tamaño del notch no afecta al dock
             s *= Math.Max(100, Math.Min(175, Config.LeerInt("Tamano", 100))) / 100f;
             E.S = s;
@@ -3460,9 +3657,22 @@ namespace BarraIOS
                     if (pantallaCompleta) { SendToBack(); isla.Cerrar(); }
                 }
             }
-            else if (m.Msg == WM_DISPLAYCHANGE)
+            else if (m.Msg == WM_DISPLAYCHANGE || m.Msg == 0x02E0 /* WM_DPICHANGED */)
             {
-                BeginInvoke(new MethodInvoker(Posicionar));
+                // Al extender/duplicar pantallas (Win+P) Windows tarda un momento en asentar todo:
+                // se recoloca enseguida y otra vez un poco después
+                BeginInvoke(new MethodInvoker(ActualizarPantallas));
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = 1500;
+                t.Tick += delegate { t.Stop(); t.Dispose(); ActualizarPantallas(); };
+                t.Start();
+                // Cuando Windows ya terminó de acomodar las pantallas: si su barra perdió el "ocultar
+                // automáticamente", se le devuelve y el dock vuelve a su lugar
+                System.Windows.Forms.Timer t2 = new System.Windows.Forms.Timer();
+                t2.Interval = 4000;
+                t2.Tick += delegate { t2.Stop(); t2.Dispose(); BarraIOS.Dock.RevisarAutoOcultar(); ActualizarPantallas(); };
+                t2.Start();
+                if (m.Msg == 0x02E0) { m.Result = IntPtr.Zero; return; } // no dejar que WinForms re-escale la ventana
             }
             base.WndProc(ref m);
         }
@@ -4081,6 +4291,20 @@ namespace BarraIOS
             version.Enabled = false;
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(version);
+        }
+
+        // Pantallas o escala cambiaron: el notch y el dock vuelven a su lugar en la pantalla principal
+        void ActualizarPantallas()
+        {
+            try
+            {
+                float nuevo = E.DpiPrincipal();
+                bool cambioEscala = Math.Abs(nuevo - E.Dpi) > 0.01f;
+                E.Dpi = nuevo;
+                CambiarTamanoNotch(Config.LeerInt("Tamano", 100)); // recalcula tamaño y posición del notch
+                if (DockAbierto) dock.Reacomodar(cambioEscala);
+            }
+            catch { }
         }
 
         // Cambia el tamaño del notch al instante, sin reiniciar el programa (el dock no se toca)

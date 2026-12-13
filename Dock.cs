@@ -732,6 +732,7 @@ namespace BarraIOS
         EnumProc enumRef;
         int msg, vx, vy, ticks;
         bool registrada, pantallaCompleta;
+        int msgExplorador; // "TaskbarCreated": el Explorador se reinició
         RECT ultimo;
         string firma = "";
         PointF inicioArrastre;
@@ -941,6 +942,7 @@ namespace BarraIOS
             SincronizarAnimacion();
             try { msgShell = RegisterWindowMessage("SHELLHOOK"); RegisterShellHookWindow(Handle); } catch { msgShell = 0; }
             msg = RegisterWindowMessage("BarraIOS_Dock");
+            msgExplorador = RegisterWindowMessage("TaskbarCreated");
             APPBARDATA a = Datos();
             a.uCallbackMessage = msg;
             SHAppBarMessage(ABM_NEW, ref a);
@@ -1004,6 +1006,9 @@ namespace BarraIOS
                 }
                 fondo = a.rc.bottom;
             }
+            // Con la barra de Windows escondida por el dock, el dock va siempre al borde de abajo,
+            // aunque Windows todavía le reserve espacio a su barra (p. ej. justo después de Win+P)
+            if (OcultaDelTodo) fondo = p.Bottom;
             vx = p.Left + (p.Width - v.ancho) / 2;
             vy = fondo - v.alto;
         }
@@ -1095,6 +1100,20 @@ namespace BarraIOS
 
         protected override void WndProc(ref Message m)
         {
+            if (msgExplorador != 0 && m.Msg == msgExplorador)
+            {
+                // El Explorador se reinició: olvidó el espacio reservado del dock y el auto-ocultar de su barra
+                try
+                {
+                    APPBARDATA a = Datos(); a.uCallbackMessage = msg;
+                    SHAppBarMessage(ABM_NEW, ref a);
+                    registrada = true; ultimo = new RECT();
+                    intentosAuto = 0;
+                    RevisarAutoOcultar();
+                    Posicionar(); Animacion();
+                }
+                catch { }
+            }
             // registro temporal: mensajes crudos del ratón que llegan a la ventana del dock
             if (REGISTRO_RATON && (m.Msg == 0x201 || m.Msg == 0x202 || m.Msg == 0x21 || m.Msg == 0x215 || m.Msg == 0x2A3 || m.Msg == 0x204 || m.Msg == 0x205))
             {
@@ -2130,6 +2149,7 @@ namespace BarraIOS
         // Cambiaron las pantallas (Win+P, otra resolución o escala): el dock vuelve a su lugar
         public void Reacomodar(bool cambioEscala)
         {
+            ultimo = new RECT(); // fuerza a volver a avisar a Windows del espacio del dock
             if (cambioEscala) Reconstruir();
             else { v.Layout(); Refrescar(true); }
             Posicionar();
@@ -2329,6 +2349,25 @@ namespace BarraIOS
             catch { return false; }
         }
 
+        // Al cambiar de pantallas (Win+P) el Explorador a veces pierde el "ocultar automáticamente" de su barra
+        // (y muestra el aviso "Una barra de herramientas ya está oculta en este lado…"). Entonces la barra de
+        // Windows vuelve a reservar su espacio abajo y empuja el dock hacia arriba. Aquí se le devuelve.
+        public static void RevisarAutoOcultar()
+        {
+            try
+            {
+                if (Config.LeerInt("BarraOculta", 0) != 1 || BarraWindowsOculta()) return;
+                APPBARDATA a = new APPBARDATA();
+                a.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                a.hWnd = FindWindow("Shell_TrayWnd", null);
+                if (a.hWnd == IntPtr.Zero) return;
+                a.lParam = (IntPtr)1;
+                SHAppBarMessage(ABM_SETSTATE, ref a);
+                if (DockActivo) Revelar(false);
+            }
+            catch { }
+        }
+
         public static void BarraWindows(bool ocultar)
         {
             try
@@ -2514,8 +2553,18 @@ namespace BarraIOS
         }
 
         // Si el Explorador la vuelve a mostrar (al reiniciarse, cambiar de pantalla…), se esconde otra vez
+        static int ticksAuto, intentosAuto;
         static void Vigilar()
         {
+            // Cada 10 s: si la barra de Windows perdió el "ocultar automáticamente" (le vuelve a reservar
+            // su espacio abajo y las ventanas maximizadas no llegan al fondo), se le devuelve.
+            // Como mucho 3 intentos seguidos, para no repetir el aviso del Explorador si algo lo impide.
+            if (++ticksAuto >= 10)
+            {
+                ticksAuto = 0;
+                if (OcultaDelTodo && !BarraWindowsOculta()) { if (intentosAuto < 3) { intentosAuto++; RevisarAutoOcultar(); } }
+                else intentosAuto = 0;
+            }
             barrasConocidas = Barras(); // por si el Explorador se reinició (ventanas nuevas)
             if (!OcultaDelTodo || Revelada) return;
             try { foreach (IntPtr h in Barras()) if (IsWindowVisible(h)) ShowWindow(h, 0); } catch { }
