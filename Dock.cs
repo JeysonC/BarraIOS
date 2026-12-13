@@ -756,6 +756,30 @@ namespace BarraIOS
             vistas = new Vistas();
             vistas.Elegir = delegate (IntPtr h) { OcultarVistas(); Activar(h); };
             vistas.DockHandle = Handle;
+            vistas.TodasLasVentanas = delegate
+            {
+                List<IntPtr> todas = new List<IntPtr>();
+                foreach (AppDock ap in v.todos) foreach (IntPtr w in ap.Ventanas) if (!todas.Contains(w)) todas.Add(w);
+                return todas;
+            };
+            vistas.IconoDeVentana = delegate (IntPtr w) { AppDock ap = AppDeVentana(w); return ap != null ? ap.Icono : null; };
+            vistas.ElegirGrupo = delegate (List<IntPtr> grupo, IntPtr principal)
+            {
+                OcultarVistas();
+                // primero las demás ventanas del grupo (sin quitarles el lugar), y al final la de esta app con el foco
+                // (Windows no deja subir ventanas de otras apps con un simple "al frente": se las pone un instante
+                // "siempre encima" y se les quita, así quedan arriba de todo sin activarse)
+                List<IntPtr> orden = new List<IntPtr>();
+                foreach (IntPtr w in grupo) if (w != principal) orden.Add(w);
+                orden.Add(principal);
+                foreach (IntPtr w in orden)
+                {
+                    if (IsIconic(w)) ShowWindow(w, 4); // restaurar sin activar
+                    SetWindowPos(w, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); // TOPMOST
+                    SetWindowPos(w, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); // vuelve a normal, ya arriba
+                }
+                Activar(principal);
+            };
             vistas.CerrarVentana = delegate (IntPtr h)
             {
                 Vistas.Cerrando(h);
@@ -1939,12 +1963,21 @@ namespace BarraIOS
         void Activar(IntPtr h)
         {
             if (IsIconic(h)) ShowWindow(h, 9); // restaurar
-            if (!SetForegroundWindow(h) || GetForegroundWindow() != h)
+            if (SetForegroundWindow(h) && GetForegroundWindow() == h) return;
+            // Windows a veces no deja pasar al frente: se "une" el teclado con la app que tiene el foco.
+            // (Antes se simulaba la tecla Alt, pero en apps como Claude o VS Code eso abre el menú
+            // Archivo/Edición/Ver…)
+            try
             {
-                keybd_event(0x12, 0, 0, UIntPtr.Zero);
-                keybd_event(0x12, 0, 2, UIntPtr.Zero);
+                uint pidFg;
+                uint hiloFg = GetWindowThreadProcessId(GetForegroundWindow(), out pidFg), yo = GetCurrentThreadId();
+                bool unido = hiloFg != yo && AttachThreadInput(hiloFg, yo, true);
+                BringWindowToTop(h);
                 SetForegroundWindow(h);
+                if (unido) AttachThreadInput(hiloFg, yo, false);
+                if (GetForegroundWindow() != h) SwitchToThisWindow(h, true); // el mismo cambio que hace Alt+Tab
             }
+            catch { }
         }
 
         static void Lanzar(AppDock a) { Lanzar(a, false); }
@@ -2091,6 +2124,20 @@ namespace BarraIOS
         {
             if (pct == Config.LeerInt("DockTamano", 100)) return;
             Config.GuardarInt("DockTamano", pct);
+            Reconstruir();
+        }
+
+        // Cambiaron las pantallas (Win+P, otra resolución o escala): el dock vuelve a su lugar
+        public void Reacomodar(bool cambioEscala)
+        {
+            if (cambioEscala) Reconstruir();
+            else { v.Layout(); Refrescar(true); }
+            Posicionar();
+            Animacion();
+        }
+
+        void Reconstruir()
+        {
             bool mac = v.modoMac;
             s = EscalaDock();
             int fo = v.fondo;
@@ -3018,6 +3065,98 @@ namespace BarraIOS
             public string Titulo = "";
             public Rectangle Caja, Mini, Cerrar;
             public bool SinVista; // minimizada sin imagen: se dibuja el icono de la app
+            // Grupo de pantalla dividida (como "Grupo | …" en la barra de Windows 11)
+            public List<IntPtr> Grupo;                         // ventanas del grupo (null = tarjeta normal)
+            public readonly List<IntPtr> ThumbsG = new List<IntPtr>();
+            public readonly List<RECTD> RecsG = new List<RECTD>();
+            public readonly List<RectangleF> RelG = new List<RectangleF>(); // posición de cada ventana (0..1) en la pantalla
+            public readonly List<Bitmap> IconosG = new List<Bitmap>();
+            public bool EsGrupo { get { return Grupo != null; } }
+        }
+
+        // ---------- Detección de pantalla dividida ----------
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        public Func<List<IntPtr>> TodasLasVentanas;          // todas las ventanas que conoce el dock
+        public Func<IntPtr, Bitmap> IconoDeVentana;          // icono de la app dueña de una ventana
+        public Action<List<IntPtr>, IntPtr> ElegirGrupo;     // traer al frente todo el grupo
+
+        static bool Marco(IntPtr h, out Rectangle r)
+        {
+            RECTD fr; r = Rectangle.Empty;
+            if (DwmGetWindowAttribute(h, 9, out fr, 16) != 0 && !GetWindowRect(h, out fr)) return false;
+            r = Rectangle.FromLTRB(fr.l, fr.t, fr.r, fr.b);
+            return r.Width > 0 && r.Height > 0;
+        }
+
+        static long Area(Rectangle r) { return r.Width <= 0 || r.Height <= 0 ? 0 : (long)r.Width * r.Height; }
+
+        // ¿La ventana está "encajada" como en la pantalla dividida? (dentro del área de trabajo,
+        // pegada al menos a dos bordes y sin ocuparla toda)
+        static bool Encajada(Rectangle r, Rectangle wa, int tol)
+        {
+            if (!Rectangle.Inflate(wa, tol, tol).Contains(r)) return false;
+            int bordes = (Math.Abs(r.Left - wa.Left) <= tol ? 1 : 0) + (Math.Abs(r.Right - wa.Right) <= tol ? 1 : 0)
+                       + (Math.Abs(r.Top - wa.Top) <= tol ? 1 : 0) + (Math.Abs(r.Bottom - wa.Bottom) <= tol ? 1 : 0);
+            double frac = (double)Area(Rectangle.Intersect(r, wa)) / Math.Max(1, Area(wa));
+            return bordes >= 2 && frac >= 0.12 && frac <= 0.88;
+        }
+
+        // Windows no dice qué ventanas forman un grupo de pantalla dividida: se deduce por su posición.
+        // Si esta ventana y otras, encajadas una al lado de otra y sin taparse, cubren casi toda la pantalla, son un grupo.
+        List<IntPtr> GrupoDe(IntPtr h)
+        {
+            if (TodasLasVentanas == null || !IsWindow(h) || IsIconic(h) || IsZoomed(h)) return null;
+            Rectangle r;
+            if (!Marco(h, out r)) return null;
+            Rectangle wa = Screen.FromHandle(h).WorkingArea;
+            int tol = (int)Math.Round(14 * s);
+            if (!Encajada(r, wa, tol)) return null;
+            List<IntPtr> g = new List<IntPtr>(); g.Add(h);
+            List<Rectangle> rs = new List<Rectangle>(); rs.Add(r);
+            long cubierto = Area(Rectangle.Intersect(r, wa));
+            foreach (IntPtr w in TodasLasVentanas())
+            {
+                if (w == h || g.Contains(w) || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w) || IsZoomed(w)) continue;
+                Rectangle rw;
+                if (!Marco(w, out rw) || Screen.FromHandle(w).WorkingArea != wa || !Encajada(rw, wa, tol)) continue;
+                bool tapa = false;
+                foreach (Rectangle o in rs)
+                    if (Area(Rectangle.Intersect(o, rw)) > 0.04 * Math.Min(Area(o), Area(rw))) { tapa = true; break; }
+                if (tapa) continue;
+                g.Add(w); rs.Add(rw); cubierto += Area(Rectangle.Intersect(rw, wa));
+            }
+            if (g.Count < 2 || cubierto < 0.88 * Area(wa)) return null;
+            // de izquierda a derecha y de arriba abajo, como se ven en pantalla
+            List<int> orden = new List<int>(); for (int i = 0; i < g.Count; i++) orden.Add(i);
+            orden.Sort((x1, x2) => rs[x1].Left != rs[x2].Left ? rs[x1].Left.CompareTo(rs[x2].Left) : rs[x1].Top.CompareTo(rs[x2].Top));
+            List<IntPtr> res = new List<IntPtr>();
+            foreach (int i in orden) res.Add(g[i]);
+            return res;
+        }
+
+        // Fondo de pantalla actual (para la miniatura del grupo, como en Windows)
+        static Bitmap fondoEscritorio; static DateTime fondoFecha;
+        static Bitmap FondoEscritorio()
+        {
+            try
+            {
+                string f = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
+                if (!File.Exists(f)) return null;
+                DateTime m = File.GetLastWriteTime(f);
+                if (fondoEscritorio == null || m != fondoFecha)
+                {
+                    using (MemoryStream ms = new MemoryStream(File.ReadAllBytes(f)))
+                    using (Image im = Image.FromStream(ms))
+                    {
+                        Bitmap b = new Bitmap(480, (int)Math.Max(1, 480.0 * im.Height / im.Width));
+                        using (Graphics gb = Graphics.FromImage(b)) { gb.InterpolationMode = InterpolationMode.HighQualityBicubic; gb.DrawImage(im, 0, 0, b.Width, b.Height); }
+                        if (fondoEscritorio != null) fondoEscritorio.Dispose();
+                        fondoEscritorio = b; fondoFecha = m;
+                    }
+                }
+                return fondoEscritorio;
+            }
+            catch { return null; }
         }
 
         readonly List<Tarjeta> tarjetas = new List<Tarjeta>();
@@ -3062,7 +3201,7 @@ namespace BarraIOS
 
         void ActualizarAsomar()
         {
-            if (sobre < 0 || sobre >= tarjetas.Count || tarjetas[sobre].SinVista) { esperaAsomar.Stop(); asomar.Quitar(); return; }
+            if (sobre < 0 || sobre >= tarjetas.Count || tarjetas[sobre].SinVista || tarjetas[sobre].EsGrupo) { esperaAsomar.Stop(); asomar.Quitar(); return; }
             if (asomar.Actual != IntPtr.Zero) { MostrarAsomar(); return; } // ya había una: cambia al instante
             esperaAsomar.Stop(); esperaAsomar.Start();
         }
@@ -3150,6 +3289,22 @@ namespace BarraIOS
             List<IntPtr> lista = new List<IntPtr>();
             foreach (IntPtr h in a.Ventanas) if (IsWindow(h) && !Oculta(h)) lista.Add(h);
             if (lista.Count == 0) { Ocultar(); return; }
+            // Si una ventana está en pantalla dividida, antes de ella va la tarjeta del grupo (como en Windows 11)
+            List<IntPtr> entradas = new List<IntPtr>();
+            List<List<IntPtr>> grupos = new List<List<IntPtr>>();
+            List<string> vistos = new List<string>();
+            foreach (IntPtr h in lista)
+            {
+                List<IntPtr> gr = null;
+                try { gr = GrupoDe(h); } catch { gr = null; }
+                if (gr != null)
+                {
+                    List<long> ids = new List<long>(); foreach (IntPtr w in gr) ids.Add(w.ToInt64()); ids.Sort();
+                    string clave = string.Join(",", ids.ConvertAll(idv => idv.ToString()).ToArray());
+                    if (!vistos.Contains(clave)) { vistos.Add(clave); entradas.Add(h); grupos.Add(gr); }
+                }
+                entradas.Add(h); grupos.Add(null);
+            }
 
             // Medidas como las de Windows 11: márgenes finos y cada tarjeta del ancho exacto de su miniatura
             int pad = 0, sep = (int)Math.Round(2 * s), lado = (int)Math.Round(7 * s), abajo = (int)Math.Round(8 * s);
@@ -3157,15 +3312,52 @@ namespace BarraIOS
             float maxW = 214 * s, maxH = 122 * s;
             // Si no entran todas en el monitor, se achican
             float disponible = monitor.Width - 24 * s;
-            float porTarjeta = (disponible - sep * (lista.Count - 1)) / lista.Count - 2 * lado;
+            float porTarjeta = (disponible - sep * (entradas.Count - 1)) / entradas.Count - 2 * lado;
             if (porTarjeta < maxW) { float k = Math.Max(0.45f, porTarjeta / maxW); maxW *= k; maxH *= k; minCard = (int)Math.Min(minCard, porTarjeta + 2 * lado); }
 
             // 1) Miniatura de cada ventana y su tamaño final
             List<Size> tam2 = new List<Size>();
             List<RECTD> recs = new List<RECTD>();
             int altoMini = 0;
-            foreach (IntPtr h in lista)
+            for (int ei = 0; ei < entradas.Count; ei++)
             {
+                IntPtr h = entradas[ei];
+                if (grupos[ei] != null)
+                {
+                    // Tarjeta del grupo: la pantalla en miniatura con cada ventana en su lugar
+                    Tarjeta tg = new Tarjeta();
+                    tg.Ventana = h; tg.Grupo = grupos[ei];
+                    Rectangle wa = Screen.FromHandle(h).WorkingArea;
+                    List<string> titulos = new List<string>();
+                    foreach (IntPtr w in tg.Grupo)
+                    {
+                        StringBuilder sbg = new StringBuilder(256);
+                        GetWindowText(w, sbg, 256);
+                        titulos.Add(sbg.Length > 0 ? sbg.ToString() : "Ventana");
+                        Bitmap ic = null;
+                        try { if (IconoDeVentana != null) ic = IconoDeVentana(w); } catch { }
+                        tg.IconosG.Add(ic);
+                        Rectangle rw; Marco(w, out rw);
+                        tg.RelG.Add(new RectangleF((rw.Left - wa.Left) / (float)wa.Width, (rw.Top - wa.Top) / (float)wa.Height,
+                                                   rw.Width / (float)wa.Width, rw.Height / (float)wa.Height));
+                        IntPtr thg; RECTD rg = new RECTD();
+                        if (DwmRegisterThumbnail(Handle, w, out thg) == 0)
+                        {
+                            RECTD wr, fr; TAM tm;
+                            if (GetWindowRect(w, out wr) && DwmGetWindowAttribute(w, 9, out fr, 16) == 0 && DwmQueryThumbnailSourceSize(thg, out tm) == 0)
+                            { rg.l = fr.l - wr.l; rg.t = fr.t - wr.t; rg.r = tm.cx - (wr.r - fr.r); rg.b = tm.cy - (wr.b - fr.b); }
+                        }
+                        else thg = IntPtr.Zero;
+                        tg.ThumbsG.Add(thg); tg.RecsG.Add(rg);
+                    }
+                    tg.Titulo = "Grupo | " + string.Join(" - ", titulos.ToArray());
+                    float kg = Math.Min(maxW / wa.Width, maxH / wa.Height);
+                    Size szg = new Size(Math.Max(1, (int)Math.Round(wa.Width * kg)), Math.Max(1, (int)Math.Round(wa.Height * kg)));
+                    altoMini = Math.Max(altoMini, szg.Height);
+                    tam2.Add(szg); recs.Add(new RECTD());
+                    tarjetas.Add(tg);
+                    continue;
+                }
                 Tarjeta t = new Tarjeta();
                 t.Ventana = h;
                 StringBuilder sb = new StringBuilder(256);
@@ -3227,6 +3419,20 @@ namespace BarraIOS
                     p.opacidad = 255; p.visible = true; p.soloCliente = false;
                     DwmUpdateThumbnailProperties(t.Thumb, ref p);
                 }
+                for (int j = 0; t.EsGrupo && j < t.ThumbsG.Count; j++)
+                {
+                    if (t.ThumbsG[j] == IntPtr.Zero) continue;
+                    RectangleF rel = t.RelG[j];
+                    PROPS p = new PROPS();
+                    p.flags = 0x1 | 0x4 | 0x8 | 0x10 | ((t.RecsG[j].r > t.RecsG[j].l) ? 0x2 : 0);
+                    p.destino.l = t.Mini.Left + (int)Math.Round(rel.X * t.Mini.Width);
+                    p.destino.t = t.Mini.Top + (int)Math.Round(rel.Y * t.Mini.Height);
+                    p.destino.r = t.Mini.Left + (int)Math.Round((rel.X + rel.Width) * t.Mini.Width);
+                    p.destino.b = t.Mini.Top + (int)Math.Round((rel.Y + rel.Height) * t.Mini.Height);
+                    p.origen = t.RecsG[j];
+                    p.opacidad = 255; p.visible = true; p.soloCliente = false;
+                    DwmUpdateThumbnailProperties(t.ThumbsG[j], ref p);
+                }
                 x += cw + sep;
             }
 
@@ -3243,7 +3449,11 @@ namespace BarraIOS
 
         void Soltar()
         {
-            foreach (Tarjeta t in tarjetas) if (t.Thumb != IntPtr.Zero) DwmUnregisterThumbnail(t.Thumb);
+            foreach (Tarjeta t in tarjetas)
+            {
+                if (t.Thumb != IntPtr.Zero) DwmUnregisterThumbnail(t.Thumb);
+                foreach (IntPtr tg in t.ThumbsG) if (tg != IntPtr.Zero) DwmUnregisterThumbnail(tg);
+            }
             tarjetas.Clear();
         }
 
@@ -3275,9 +3485,36 @@ namespace BarraIOS
                 Tarjeta t = tarjetas[i];
                 if (i == sobre) D.Llenar(g, Hover, t.Caja, 8 * s); // mismo radio que las esquinas de la ventana
                 int ix = t.Caja.X + interior;
-                if (icono != null) g.DrawImage(icono, new Rectangle(ix, t.Caja.Y + (cab - isz) / 2, isz, isz));
-                int tx = ix + isz + (int)Math.Round(8 * s);
-                int tr = (i == sobre ? t.Cerrar.Left : t.Caja.Right - interior) - (int)Math.Round(4 * s);
+                int tx;
+                if (t.EsGrupo)
+                {
+                    // Iconos de las apps del grupo, uno tras otro
+                    int xi = ix;
+                    foreach (Bitmap bi in t.IconosG)
+                    {
+                        if (bi != null) g.DrawImage(bi, new Rectangle(xi, t.Caja.Y + (cab - isz) / 2, isz, isz));
+                        xi += isz + (int)Math.Round(3 * s);
+                    }
+                    tx = xi + (int)Math.Round(5 * s);
+                    // Fondo de pantalla detrás de las ventanas (las ventanas las dibuja Windows encima)
+                    Bitmap fe = FondoEscritorio();
+                    using (GraphicsPath gp = D.Redondo(t.Mini, 4 * s))
+                    {
+                        if (fe != null) using (TextureBrush tb = new TextureBrush(fe, WrapMode.Clamp))
+                        {
+                            tb.ScaleTransform((float)t.Mini.Width / fe.Width, (float)t.Mini.Height / fe.Height, MatrixOrder.Append);
+                            tb.TranslateTransform(t.Mini.X, t.Mini.Y, MatrixOrder.Append);
+                            g.FillPath(tb, gp);
+                        }
+                        else using (SolidBrush sb2 = new SolidBrush(Color.FromArgb(30, 30, 30))) g.FillPath(sb2, gp);
+                    }
+                }
+                else
+                {
+                    if (icono != null) g.DrawImage(icono, new Rectangle(ix, t.Caja.Y + (cab - isz) / 2, isz, isz));
+                    tx = ix + isz + (int)Math.Round(8 * s);
+                }
+                int tr = (i == sobre && !t.EsGrupo ? t.Cerrar.Left : t.Caja.Right - interior) - (int)Math.Round(4 * s);
                 RectangleF zt = new RectangleF(tx, t.Caja.Y, Math.Max(1, tr - tx), cab);
                 using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
                 using (SolidBrush b = new SolidBrush(Color.White))
@@ -3286,7 +3523,7 @@ namespace BarraIOS
                     sf.LineAlignment = StringAlignment.Center;
                     g.DrawString(t.Titulo, fTitulo, b, zt, sf);
                 }
-                if (i == sobre)
+                if (i == sobre && !t.EsGrupo)
                 {
                     if (sobreCerrar) D.Llenar(g, Color.FromArgb(196, 43, 28), t.Cerrar, 4 * s);
                     using (StringFormat sf = new StringFormat())
@@ -3312,7 +3549,7 @@ namespace BarraIOS
             base.OnMouseMove(e);
             int n = -1; bool c = false;
             for (int i = 0; i < tarjetas.Count; i++)
-                if (tarjetas[i].Caja.Contains(e.Location)) { n = i; c = tarjetas[i].Cerrar.Contains(e.Location); break; }
+                if (tarjetas[i].Caja.Contains(e.Location)) { n = i; c = !tarjetas[i].EsGrupo && tarjetas[i].Cerrar.Contains(e.Location); break; }
             if (n != sobre || c != sobreCerrar) { bool otra = n != sobre; sobre = n; sobreCerrar = c; Invalidate(); if (otra) ActualizarAsomar(); }
         }
 
@@ -3331,6 +3568,12 @@ namespace BarraIOS
             if (n < 0) return;
             Tarjeta t = tarjetas[n];
             esperaAsomar.Stop(); asomar.Quitar();
+            if (t.EsGrupo)
+            {
+                // Clic en el grupo: vuelven al frente todas sus ventanas, como en Windows
+                if (e.Button == MouseButtons.Left && ElegirGrupo != null) ElegirGrupo(t.Grupo, t.Ventana);
+                return;
+            }
             if (e.Button == MouseButtons.Right) { MenuVentana(t.Ventana, PointToScreen(e.Location)); return; }
             bool cerrar = e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && t.Cerrar.Contains(e.Location));
             if (cerrar) { if (CerrarVentana != null) CerrarVentana(t.Ventana); }
