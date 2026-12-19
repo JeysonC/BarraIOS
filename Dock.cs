@@ -1874,7 +1874,12 @@ namespace BarraIOS
         AppDock vistaCandidata;
         double vistaDesde, vistaUltimaVez;
         const double ESPERA_VISTAS = 0.35;   // lo que hay que quedarse sobre el icono para que aparezcan
-        const double GRACIA_VISTAS = 0.30;   // margen al salir (para poder subir el cursor hasta ellas)
+        const double GRACIA_VISTAS = 0.30;   // margen al salir (lo justo para subir el cursor hasta las miniaturas)
+        const double CAMBIO_VISTAS = 0.50;   // hay que quedarse un momento sobre OTRA app para que cambien sus miniaturas
+        bool vistasFijas;                    // abiertas con un clic: se quedan hasta elegir o hacer clic afuera
+        AppDock otraCandidata; double otraDesde;
+        bool botonAntesV;
+        [DllImport("user32.dll", EntryPoint = "GetAsyncKeyState")] static extern short TeclaAsync(int tecla);
 
         bool SobreVistas()
         {
@@ -1893,7 +1898,7 @@ namespace BarraIOS
 
         void OcultarVistas()
         {
-            vistaCandidata = null;
+            vistaCandidata = null; otraCandidata = null; vistasFijas = false;
             if (vistas == null) return;
             bool estaba = vistas.Visible;
             vistas.Ocultar();
@@ -1906,6 +1911,20 @@ namespace BarraIOS
             }
         }
 
+        // Con el cursor en las miniaturas, el dock "señala" la app de esas miniaturas (no la última
+        // por la que pasó el cursor, p. ej. Outlook camino a la miniatura de Brave)
+        void SenalarAppDeVistas()
+        {
+            AppDock ap = vistas.App;
+            if (ap == null || !v.todos.Contains(ap) || v.arrastrando) return;
+            if (v.hover == ap && Math.Abs(v.raton.X - ap.XA) <= 1) return;
+            v.raton = new PointF(ap.XA, v.pill.Y + v.pill.Height / 2);
+            v.dentro = true;
+            v.hover = ap;
+            otraCandidata = null;
+            Animacion();
+        }
+
         void VigilarVistas()
         {
             RevisarInicio();
@@ -1916,10 +1935,27 @@ namespace BarraIOS
             double ahora = reloj.Elapsed.TotalSeconds;
             if (!Visible || Escondido || v.arrastrando || menu.Visible) { if (vistas.Visible) OcultarVistas(); vistaCandidata = null; return; }
 
+            bool boton = (TeclaAsync(0x01) & 0x8000) != 0 || (TeclaAsync(0x02) & 0x8000) != 0;
+            bool clicNuevo = boton && !botonAntesV;
+            botonAntesV = boton;
+            if (vistas.Visible && vistasFijas)
+            {
+                // Abiertas con un clic (como en Windows): pasar sobre otras apps no las cierra;
+                // se cierran al elegir una, con un clic afuera o con otro clic en el icono
+                bool enDock = v.ZonaRaton().Contains(PointToClient(Cursor.Position));
+                if (clicNuevo && !SobreVistas() && !enDock) { OcultarVistas(); return; }
+                if (SobreVistas()) SenalarAppDeVistas();
+                AppDock fa = vistas.App;
+                if (fa == null || Vistas.Abiertas(fa) == 0) OcultarVistas();
+                else if (Vistas.Firma(fa) != vistas.FirmaActual) MostrarVistas(fa);
+                return;
+            }
+
             if (SobreVistas())
             {
                 vistaUltimaVez = ahora;
                 AppDock ap = vistas.App;
+                SenalarAppDeVistas();
                 if (ap == null || Vistas.Abiertas(ap) == 0) OcultarVistas();
                 else if (Vistas.Firma(ap) != vistas.FirmaActual) MostrarVistas(ap); // se abrió o cerró una ventana
                 return;
@@ -1928,21 +1964,31 @@ namespace BarraIOS
             AppDock h = (v.dentro && v.presionado == null && arrastreSobreActivo == false) ? v.Buscar(PointToClient(Cursor.Position)) : null;
             if (h != null && !h.Inicio && Vistas.Abiertas(h) >= 1)
             {
-                vistaUltimaVez = ahora;
                 if (vistas.Visible)
                 {
-                    if (h != vistas.App || Vistas.Firma(h) != vistas.FirmaActual) MostrarVistas(h);
+                    if (h == vistas.App)
+                    {
+                        vistaUltimaVez = ahora; otraCandidata = null;
+                        if (Vistas.Firma(h) != vistas.FirmaActual) MostrarVistas(h);
+                    }
+                    else
+                    {
+                        // Pasar de largo por otra app (camino a la miniatura) no cambia nada: hay que quedarse un momento
+                        if (h != otraCandidata) { otraCandidata = h; otraDesde = ahora; }
+                        else if (ahora - otraDesde >= CAMBIO_VISTAS) { vistaUltimaVez = ahora; otraCandidata = null; MostrarVistas(h); }
+                    }
                 }
                 else
                 {
+                    vistaUltimaVez = ahora;
                     if (h != vistaCandidata) { vistaCandidata = h; vistaDesde = ahora; }
                     else if (ahora - vistaDesde >= ESPERA_VISTAS) MostrarVistas(h);
                 }
                 return;
             }
-            vistaCandidata = null;
+            vistaCandidata = null; otraCandidata = null;
             if (!vistas.Visible) return;
-            if (h != null) { OcultarVistas(); return; } // pasó a un icono sin ventanas abiertas
+            // Fuera de la app (otra sin ventanas, espacio vacío o fuera del dock): se espera un momento antes de cerrar
             if (ahora - vistaUltimaVez > GRACIA_VISTAS)
             {
                 OcultarVistas();
@@ -1953,6 +1999,7 @@ namespace BarraIOS
         void Clic(AppDock a)
         {
             a.VEscala -= 2.5f; // pequeño rebote
+            if (vistas.Visible && vistas.App != a) OcultarVistas(); // clic en otra app: se cierran las miniaturas que había
             if (a.Inicio) { Teclas.Tecla(0x5B); return; } // tecla Windows: abre el menú Inicio
             Keys mod = Control.ModifierKeys;
             bool ctrl = (mod & Keys.Control) != 0, shift = (mod & Keys.Shift) != 0;
@@ -1969,8 +2016,15 @@ namespace BarraIOS
 
             if (a.Ventanas.Count > 1)
             {
-                // Varias ventanas: se muestran las miniaturas para elegir cuál abrir (como en Windows)
-                if (!(vistas.Visible && vistas.App == a)) MostrarVistas(a);
+                // Varias ventanas: se muestran las miniaturas para elegir cuál abrir (como en Windows).
+                // Quedan fijas hasta elegir, hacer clic afuera o volver a hacer clic en el icono
+                if (vistas.Visible && vistas.App == a)
+                {
+                    if (vistasFijas) OcultarVistas(); else vistasFijas = true;
+                    return;
+                }
+                MostrarVistas(a);
+                vistasFijas = vistas.Visible;
                 return;
             }
             OcultarVistas(); // con una sola ventana el clic la abre o la minimiza directamente
@@ -3526,13 +3580,32 @@ namespace BarraIOS
             try { Dibujar(g); } catch { } // un icono recién reemplazado no debe tumbar el panel
         }
 
+        static GraphicsPath Esquinas(RectangleF r, float si, float sd, float id, float ii)
+        {
+            GraphicsPath p = new GraphicsPath();
+            p.AddArc(r.X, r.Y, 2 * si, 2 * si, 180, 90);
+            p.AddArc(r.Right - 2 * sd, r.Y, 2 * sd, 2 * sd, 270, 90);
+            p.AddArc(r.Right - 2 * id, r.Bottom - 2 * id, 2 * id, 2 * id, 0, 90);
+            p.AddArc(r.X, r.Bottom - 2 * ii, 2 * ii, 2 * ii, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
         void Dibujar(Graphics g)
         {
             int interior = (int)Math.Round(10 * s), cab = (int)Math.Round(30 * s), isz = (int)Math.Round(16 * s);
             for (int i = 0; i < tarjetas.Count; i++)
             {
                 Tarjeta t = tarjetas[i];
-                if (i == sobre) D.Llenar(g, Hover, t.Caja, 8 * s); // mismo radio que las esquinas de la ventana
+                if (i == sobre)
+                {
+                    // Como en Windows: las esquinas pegadas al borde del panel siguen su curva (8 px);
+                    // las que dan hacia otra miniatura casi no se curvan (4 px)
+                    float ext = 8 * s, inte = 4 * s;
+                    bool izq = t.Caja.Left <= 0, der = t.Caja.Right >= ClientSize.Width;
+                    using (GraphicsPath gp = Esquinas(t.Caja, izq ? ext : inte, der ? ext : inte, der ? ext : inte, izq ? ext : inte))
+                    using (SolidBrush hb = new SolidBrush(Hover)) g.FillPath(hb, gp);
+                }
                 int ix = t.Caja.X + interior;
                 int tx;
                 if (t.EsGrupo)

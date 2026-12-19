@@ -595,6 +595,21 @@ namespace BarraIOS
             });
         }
 
+        // Lleva la canción al segundo indicado (Spotify, YouTube y la mayoría de reproductores lo aceptan)
+        static DateTime ultimoSalto = DateTime.MinValue;
+        public static void IrA(double segundos)
+        {
+            ultimoSalto = DateTime.Now;
+            object ses = sesActual;
+            if (ses == null || mgr == null) return;
+            long ticks = (long)(Math.Max(0, segundos) * 10000000.0); // la posición va en unidades de 100 ns
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { Esperar(tSes.GetMethod("TryChangePlaybackPositionAsync").Invoke(ses, new object[] { ticks }), typeof(bool)); }
+                catch { }
+            });
+        }
+
         static void Leer()
         {
             object ses = ElegirSesion();
@@ -656,7 +671,8 @@ namespace BarraIOS
                 E.Sonando = estado == 4;
                 E.Titulo = tit; E.Artista = art; E.App = app;
                 E.Dur = dur > 1 ? dur : 0;
-                E.Pos = pos; E.PosHora = hora;
+                // justo después de saltar a otro momento, el reproductor aún puede informar la posición vieja
+                if ((DateTime.Now - ultimoSalto).TotalSeconds > 1.5 || nueva) { E.Pos = pos; E.PosHora = hora; }
                 if (nueva)
                 {
                     E.Portada = portada;
@@ -1832,7 +1848,8 @@ namespace BarraIOS
     {
         public readonly float s;
         public readonly Font fHora, fChica, fTitulo, fTexto, fPeq, fPeqB, fTemp, fCal, fCalB, fMini, fCrono;
-        public RectangleF bPrev, bPlay, bNext, sVol, bMute, sBri, cClima, cCal, bBandeja, bSalida;
+        public RectangleF bPrev, bPlay, bNext, sVol, bMute, sBri, cClima, cCal, bBandeja, bSalida, sProg;
+        public double ProgArrastre = -1; // mientras se arrastra la barra de la canción: segundo elegido
         // Pestañas: 0 = Inicio, 1 = Trabajo
         public int Pestana;
         public RectangleF segInicio, segTrabajo, segControl, bCrono, bStop, cProyecto, bRegistro;
@@ -2371,12 +2388,18 @@ namespace BarraIOS
             }
             y += 64 * s + 12 * s;
 
-            RectangleF prog = new RectangleF(x0, y, cw, 5 * s);
-            D.Llenar(g, Col.Pista, prog, 2.5f * s);
+            // Barra de la canción: clic o arrastre para ir a otro momento (se engrosa al señalarla, como en iOS)
+            sProg = (hay && dur > 0) ? new RectangleF(x0, y - 8 * s, cw, 21 * s) : RectangleF.Empty;
+            bool activa = !sProg.IsEmpty && (sProg.Contains(Raton) || ProgArrastre >= 0);
+            if (ProgArrastre >= 0) pos = Math.Min(dur, ProgArrastre);
+            float gp = activa ? 8 * s : 5 * s, yp = y + 2.5f * s - gp / 2;
+            RectangleF prog = new RectangleF(x0, yp, cw, gp);
+            D.Llenar(g, Col.Pista, prog, gp / 2);
             if (hay && dur > 0)
             {
                 float f = (float)Math.Min(1, pos / dur);
-                D.Llenar(g, son ? col : Color.FromArgb(200, 200, 205), new RectangleF(x0, y, Math.Max(5 * s, cw * f), 5 * s), 2.5f * s);
+                D.Llenar(g, son ? col : Color.FromArgb(200, 200, 205), new RectangleF(x0, yp, Math.Max(gp, cw * f), gp), gp / 2);
+                if (activa) D.Circulo(g, Color.White, x0 + cw * f, yp + gp / 2, 6.5f * s);
                 D.Texto(g, Tiempo(pos), fPeq, Col.GrisOsc, new RectangleF(x0, y + 7 * s, 80 * s, 15 * s), StringAlignment.Near, StringAlignment.Near);
                 D.Texto(g, "-" + Tiempo(dur - pos), fPeq, Col.GrisOsc, new RectangleF(x0 + cw - 80 * s, y + 7 * s, 80 * s, 15 * s), StringAlignment.Far, StringAlignment.Near);
             }
@@ -3053,6 +3076,7 @@ namespace BarraIOS
                 MenuSalida(new Point(pt.X - (int)(230 * s), pt.Y));
                 return;
             }
+            else if (!pin.sProg.IsEmpty && pin.sProg.Contains(p)) { arrastre = 3; Arrastrar(p); }
             else if (pin.bMute.Contains(p)) barra.AlternarMudo();
             else if (pin.sVol.Contains(p)) { arrastre = 1; Arrastrar(p); }
             else if (!pin.sBri.IsEmpty && pin.sBri.Contains(p)) { arrastre = 2; Arrastrar(p); }
@@ -3153,6 +3177,15 @@ namespace BarraIOS
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (arrastre == 3 && pin.ProgArrastre >= 0)
+            {
+                double destino = pin.ProgArrastre;
+                Medios.IrA(destino);
+                // se muestra ya en la nueva posición, sin esperar a que el reproductor lo confirme
+                lock (E.L) { E.Pos = destino; E.PosHora = DateTime.Now; }
+                pin.ProgArrastre = -1;
+                RenderCache(); Pintar();
+            }
             arrastre = 0;
             Soltar();
             if (e.Button == MouseButtons.Right)
@@ -3248,6 +3281,16 @@ namespace BarraIOS
 
         void Arrastrar(PointF p)
         {
+            if (arrastre == 3)
+            {
+                // Barra de la canción: mientras se arrastra solo se mueve el punto; al soltar, la canción salta ahí
+                RectangleF rp = pin.sProg;
+                double dur; lock (E.L) dur = E.Dur;
+                if (rp.Width <= 0 || dur <= 0) return;
+                pin.ProgArrastre = Math.Max(0, Math.Min(1, (p.X - rp.X) / rp.Width)) * dur;
+                RenderCache(); Pintar();
+                return;
+            }
             RectangleF r = arrastre == 1 ? pin.sVol : pin.sBri;
             if (r.Width <= 0) return;
             float v = Math.Max(0, Math.Min(1, (p.X - r.X) / r.Width));
