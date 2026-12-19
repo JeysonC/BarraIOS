@@ -3567,6 +3567,7 @@ namespace BarraIOS
             pin = new Pintor(s);
             pin.Pestana = Config.LeerInt("Pestana", 0) == 1 ? 1 : 0;
             isla = new Isla(this, pin);
+            BarraIOS.Dock.SinPeek(isla.Handle); BarraIOS.Dock.SinPeek(Handle); // el notch tampoco se desvanece con la vista previa
             Crono.Cargar();
 
             estilo = Config.LeerInt("Estilo2", 3);

@@ -757,6 +757,7 @@ namespace BarraIOS
             vistas = new Vistas();
             vistas.Elegir = delegate (IntPtr h) { OcultarVistas(); Activar(h); };
             vistas.DockHandle = Handle;
+            SinPeek(Handle); SinPeek(vistas.Handle); // siguen visibles durante la vista previa de Windows
             vistas.TodasLasVentanas = delegate
             {
                 List<IntPtr> todas = new List<IntPtr>();
@@ -2565,6 +2566,13 @@ namespace BarraIOS
             return prog == "startmenuexperiencehost.exe" || prog == "searchhost.exe" || prog == "searchapp.exe" || prog == "shellexperiencehost.exe";
         }
 
+        // Que la ventana NO se vuelva transparente durante la vista previa ("Peek") de Windows
+        [DllImport("dwmapi.dll", EntryPoint = "DwmSetWindowAttribute")] static extern int AtributoDwm(IntPtr h, int attr, ref int val, int size);
+        public static void SinPeek(IntPtr h)
+        {
+            try { int si = 1; AtributoDwm(h, 12, ref si, 4); } catch { } // DWMWA_EXCLUDED_FROM_PEEK
+        }
+
         public static bool EsCaptura()
         {
             string[] capturas = { "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe" };
@@ -3020,7 +3028,7 @@ namespace BarraIOS
             protected override void OnPaintBackground(PaintEventArgs e) { e.Graphics.Clear(Color.Black); }
         }
 
-        const double OSCURO = 0.55, ENTRADA = 0.14; // cuánto se oscurece y en cuánto tiempo aparece
+        const double OSCURO = 0.55, ENTRADA = 0.10; // cuánto se oscurece y en cuánto tiempo aparece
         readonly Velo velo = new Velo();
         readonly Lienzo lienzo = new Lienzo();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -3077,6 +3085,12 @@ namespace BarraIOS
             else if (DwmQueryThumbnailSourceSize(t, out tam) == 0) { recorte.r = tam.cx; recorte.b = tam.cy; fr.r = fr.l + tam.cx; fr.b = fr.t + tam.cy; }
             thumb = t; ventana = h;
             zona = Rectangle.FromLTRB(fr.l, fr.t, fr.r, fr.b);
+            // Píxel por píxel: el destino mide exactamente lo mismo que la parte de la imagen que se usa.
+            // Si no coinciden (p. ej. Windows informa otro tamaño para esa ventana), la imagen se estiraría y se vería borrosa
+            {
+                int rw = recorte.r - recorte.l, rh = recorte.b - recorte.t;
+                if (rw > 40 && rh > 40) zona = new Rectangle(fr.l, fr.t, rw, rh);
+            }
 
             Rectangle mon = Screen.FromRectangle(zona).Bounds;
             // 1 px menos que el monitor: así Windows no cree que hay una app a pantalla completa
@@ -3086,12 +3100,14 @@ namespace BarraIOS
                 lz = Rectangle.FromLTRB(lz.Left, lz.Top + 1, lz.Right, lz.Bottom);
             lienzo.Bounds = lz;
             Aplicar(yaVisible ? 1f : 0f, lz);
+            // Primero se muestran y DESPUÉS se ordenan: al mostrarse, una ventana sube al frente, y si el velo
+            // oscuro quedaba encima de la ventana mostrada, esta se veía apagada y borrosa
+            if (!velo.Visible) velo.Show();
+            if (!lienzo.Visible) lienzo.Show();
             const uint F = 0x0010 | 0x0040; // sin activar, mostrar
             SetWindowPos(velo.Handle, new IntPtr(-1), vb.X, vb.Y, vb.Width, vb.Height, F);
             SetWindowPos(lienzo.Handle, new IntPtr(-1), lz.X, lz.Y, lz.Width, lz.Height, F);
             foreach (IntPtr a in arriba) if (a != IntPtr.Zero) SetWindowPos(a, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-            if (!velo.Visible) velo.Show();
-            if (!lienzo.Visible) lienzo.Show();
             if (yaVisible) { velo.Opacity = OSCURO; timer.Stop(); }
             else { reloj.Reset(); reloj.Start(); timer.Start(); }
         }
@@ -3300,20 +3316,58 @@ namespace BarraIOS
         }
         readonly Asomar asomar = new Asomar();
         readonly System.Windows.Forms.Timer esperaAsomar = new System.Windows.Forms.Timer();
-        const int ESPERA_ASOMAR = 450; // ms sobre la miniatura antes de mostrar la ventana
+        const int ESPERA_ASOMAR = 250; // ms sobre la miniatura antes de mostrar la ventana
 
         void ActualizarAsomar()
         {
-            if (sobre < 0 || sobre >= tarjetas.Count || tarjetas[sobre].SinVista || tarjetas[sobre].EsGrupo) { esperaAsomar.Stop(); asomar.Quitar(); return; }
-            if (asomar.Actual != IntPtr.Zero) { MostrarAsomar(); return; } // ya había una: cambia al instante
+            if (sobre < 0 || sobre >= tarjetas.Count || tarjetas[sobre].SinVista || tarjetas[sobre].EsGrupo) { esperaAsomar.Stop(); QuitarAsomar(); return; }
+            if (asomar.Actual != IntPtr.Zero || peekNativo != IntPtr.Zero) { MostrarAsomar(); return; } // ya había una: cambia al instante
             esperaAsomar.Stop(); esperaAsomar.Start();
+        }
+
+        // ---- Vista previa de Windows (Aero Peek) ----
+        [DllImport("dwmapi.dll", EntryPoint = "#113")] static extern int DwmpActivateLivePreview(uint activar, IntPtr ventana, IntPtr encima, uint tipo, IntPtr reservado);
+        IntPtr peekNativo = IntPtr.Zero;
+        static int peekDisponible = -1; // -1 sin probar, 0 no, 1 sí
+
+        bool PeekNativo(IntPtr h)
+        {
+            if (peekDisponible == 0) return false;
+            try
+            {
+                if (peekDisponible == -1)
+                {
+                    // Si "Peek" está apagado en Windows (Opciones de rendimiento), se usa la del dock
+                    object v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM", "EnableAeroPeek", 1);
+                    if (v is int && (int)v == 0) { peekDisponible = 0; return false; }
+                }
+                int r = DwmpActivateLivePreview(1, h, Handle, 3, IntPtr.Zero); // 3 = vista previa de una ventana
+                if (r != 0) { peekDisponible = 0; return false; }
+                peekDisponible = 1; peekNativo = h;
+                return true;
+            }
+            catch { peekDisponible = 0; return false; }
+        }
+
+        void QuitarAsomar()
+        {
+            if (peekNativo != IntPtr.Zero)
+            {
+                try { DwmpActivateLivePreview(0, peekNativo, Handle, 3, IntPtr.Zero); } catch { }
+                peekNativo = IntPtr.Zero;
+            }
+            asomar.Quitar();
         }
 
         void MostrarAsomar()
         {
             esperaAsomar.Stop();
             if (sobre < 0 || sobre >= tarjetas.Count) return;
-            asomar.Mostrar(tarjetas[sobre].Ventana, new IntPtr[] { DockHandle, Handle });
+            IntPtr h = tarjetas[sobre].Ventana;
+            // Primero la vista previa de Windows (la misma "Peek" de su barra: nítida y con las demás ventanas
+            // transparentes); si no está disponible, la propia del dock
+            if (PeekNativo(h)) { asomar.Quitar(); return; }
+            asomar.Mostrar(h, new IntPtr[] { DockHandle, Handle });
         }
 
         static readonly Color Fondo = Color.FromArgb(40, 40, 40);
@@ -3378,7 +3432,7 @@ namespace BarraIOS
         // centroX = centro del icono; baseY = borde inferior del panel (en pantalla)
         public void Mostrar(AppDock a, int centroX, int baseY, Rectangle monitor)
         {
-            esperaAsomar.Stop(); asomar.Quitar();
+            esperaAsomar.Stop(); QuitarAsomar();
             Soltar();
             App = a;
             FirmaActual = Firma(a);
@@ -3562,7 +3616,7 @@ namespace BarraIOS
 
         public void Ocultar()
         {
-            esperaAsomar.Stop(); asomar.Quitar();
+            esperaAsomar.Stop(); QuitarAsomar();
             Soltar();
             App = null;
             FirmaActual = "";
@@ -3679,7 +3733,7 @@ namespace BarraIOS
         {
             base.OnMouseLeave(e);
             if (sobre != -1) { sobre = -1; sobreCerrar = false; Invalidate(); }
-            esperaAsomar.Stop(); asomar.Quitar();
+            esperaAsomar.Stop(); QuitarAsomar();
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -3689,7 +3743,7 @@ namespace BarraIOS
             for (int i = 0; i < tarjetas.Count; i++) if (tarjetas[i].Caja.Contains(e.Location)) { n = i; break; }
             if (n < 0) return;
             Tarjeta t = tarjetas[n];
-            esperaAsomar.Stop(); asomar.Quitar();
+            esperaAsomar.Stop(); QuitarAsomar();
             if (t.EsGrupo)
             {
                 // Clic en el grupo: vuelven al frente todas sus ventanas, como en Windows
@@ -3702,7 +3756,7 @@ namespace BarraIOS
             else if (e.Button == MouseButtons.Left && Elegir != null) Elegir(t.Ventana);
         }
 
-        protected override void OnFormClosing(FormClosingEventArgs e) { esperaAsomar.Stop(); asomar.Cerrar(); Soltar(); base.OnFormClosing(e); }
+        protected override void OnFormClosing(FormClosingEventArgs e) { esperaAsomar.Stop(); QuitarAsomar(); asomar.Cerrar(); Soltar(); base.OnFormClosing(e); }
     }
 
     class Minimizacion : Form
