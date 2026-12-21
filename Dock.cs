@@ -430,6 +430,15 @@ namespace BarraIOS
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EndTask(IntPtr h, bool apagado, bool forzar);
+
+        // Cerrar una ventana. Las abiertas "como administrador" no aceptan mensajes de un programa normal
+        // (protección de Windows): a esas se les pide cerrar con EndTask, como hace el Administrador de tareas
+        static void CerrarVentanaSegura(IntPtr h)
+        {
+            if (!PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero)) // WM_CLOSE
+                try { EndTask(h, false, false); } catch { }
+        }
         [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
         [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
@@ -785,7 +794,7 @@ namespace BarraIOS
             vistas.CerrarVentana = delegate (IntPtr h)
             {
                 Vistas.Cerrando(h);
-                PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+                CerrarVentanaSegura(h);
                 // La miniatura se quita al instante, como en Windows
                 AppDock ap = vistas.App;
                 if (ap == null || Vistas.Abiertas(ap) == 0) OcultarVistas();
@@ -2037,6 +2046,9 @@ namespace BarraIOS
         void Activar(IntPtr h)
         {
             if (IsIconic(h)) ShowWindow(h, 9); // restaurar
+            // Ventana de administrador minimizada: Windows no deja que un programa normal la restaure;
+            // el cambio de ventana de Alt+Tab sí puede
+            if (IsIconic(h)) { SwitchToThisWindow(h, true); return; }
             if (SetForegroundWindow(h) && GetForegroundWindow() == h) return;
             // Windows a veces no deja pasar al frente: se "une" el teclado con la app que tiene el foco.
             // (Antes se simulaba la tecla Alt, pero en apps como Claude o VS Code eso abre el menú
@@ -2087,7 +2099,7 @@ namespace BarraIOS
                 string prog = ProgramaDe(h);
                 // El Explorador y el marco de las apps de la Tienda llevan dentro otras cosas de Windows:
                 // a esos solo se les pide cerrar la ventana
-                if (prog == "explorer.exe" || prog == "applicationframehost.exe") { PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); continue; }
+                if (prog == "explorer.exe" || prog == "applicationframehost.exe") { CerrarVentanaSegura(h); continue; }
                 if (!pids.Contains(pid)) pids.Add(pid);
             }
             foreach (uint pid in pids)
@@ -2140,7 +2152,7 @@ namespace BarraIOS
                 if (a.Ventanas.Count > 0)
                     Opcion(a.Ventanas.Count > 1 ? "Cerrar todas las ventanas" : "Cerrar ventana", delegate
                     {
-                        foreach (IntPtr h in a.Ventanas.ToArray()) PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero);
+                        foreach (IntPtr h in a.Ventanas.ToArray()) CerrarVentanaSegura(h);
                     });
                 if (a.Ventanas.Count > 0) Opcion("Finalizar tarea", delegate { FinalizarTarea(a); });
                 menu.Items.Add(new ToolStripSeparator());
