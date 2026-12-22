@@ -359,6 +359,65 @@ namespace BarraIOS
         }
     }
 
+    // Paneles del sistema (Configuración rápida, notificaciones…): encontrar el que está a la vista y darle el foco
+    static class VentanaShell
+    {
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECTS r);
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool unir);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v, int size);
+        [StructLayout(LayoutKind.Sequential)] struct RECTS { public int l, t, r, b; }
+
+        public static IntPtr PanelVisible()
+        {
+            List<uint> pids = new List<uint>();
+            foreach (string n in new string[] { "ShellExperienceHost", "ShellHost" })
+                try { foreach (Process pr in Process.GetProcessesByName(n)) pids.Add((uint)pr.Id); } catch { }
+            if (pids.Count == 0) return IntPtr.Zero;
+            IntPtr res = IntPtr.Zero;
+            EnumWindows(delegate (IntPtr h, IntPtr l)
+            {
+                if (!IsWindowVisible(h)) return true;
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                if (!pids.Contains(pid)) return true;
+                int oculta;
+                if (DwmGetWindowAttribute(h, 14, out oculta, 4) == 0 && oculta != 0) return true; // invisible ("cloaked")
+                RECTS r;
+                if (!GetWindowRect(h, out r) || r.r - r.l < 150 || r.b - r.t < 150) return true;
+                res = h; return false; // la primera de arriba hacia abajo
+            }, IntPtr.Zero);
+            return res;
+        }
+
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int tecla);
+        public static bool Boton(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+        public static bool Contiene(IntPtr h, Point p)
+        {
+            RECTS r;
+            return GetWindowRect(h, out r) && p.X >= r.l && p.X < r.r && p.Y >= r.t && p.Y < r.b;
+        }
+
+        public static void Enfocar(IntPtr h)
+        {
+            if (SetForegroundWindow(h) && GetForegroundWindow() == h) return;
+            try
+            {
+                uint pidFg;
+                uint hiloFg = GetWindowThreadProcessId(GetForegroundWindow(), out pidFg), yo = GetCurrentThreadId();
+                bool unido = hiloFg != yo && AttachThreadInput(hiloFg, yo, true);
+                SetForegroundWindow(h);
+                if (unido) AttachThreadInput(hiloFg, yo, false);
+            }
+            catch { }
+        }
+    }
+
     class Audio
     {
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCom { }
@@ -1848,7 +1907,7 @@ namespace BarraIOS
     {
         public readonly float s;
         public readonly Font fHora, fChica, fTitulo, fTexto, fPeq, fPeqB, fTemp, fCal, fCalB, fMini, fCrono;
-        public RectangleF bPrev, bPlay, bNext, sVol, bMute, sBri, cClima, cCal, bBandeja, bSalida, sProg;
+        public RectangleF bPrev, bPlay, bNext, sVol, bMute, sBri, cClima, cCal, bBandeja, bSalida, sProg, bRed;
         public double ProgArrastre = -1; // mientras se arrastra la barra de la canción: segundo elegido
         // Pestañas: 0 = Inicio, 1 = Trabajo
         public int Pestana;
@@ -2083,7 +2142,11 @@ namespace BarraIOS
             string sis = "CPU " + E.Cpu + "%   RAM " + E.Ram + "%";
             float ws = D.Ancho(g, sis, fPeq);
             D.Texto(g, sis, fPeq, Col.Gris, new RectangleF(xr - ws, y, ws + 2, h));
-            D.IconoRed(g, xr - ws - 10 * s - 22 * s, cy, s);
+            // Icono de red: al hacer clic abre la Configuración rápida de Windows (Wi-Fi, Bluetooth, volumen…)
+            float xRed = xr - ws - 10 * s - 22 * s;
+            bRed = new RectangleF(xRed - 2 * s, cy - 11 * s, 26 * s, 22 * s); // el icono mide 22 px desde xRed
+            if (bRed.Contains(Raton)) D.Llenar(g, Color.FromArgb(60, 60, 64), bRed, 6 * s);
+            D.IconoRed(g, xRed, cy, s);
         }
 
         // ---------- Avisos cortos (volumen, canción nueva, cargando) ----------
@@ -2974,6 +3037,44 @@ namespace BarraIOS
             }
         }
 
+        // Configuración rápida de Windows (Wi-Fi, Bluetooth, volumen…). Se abre por su dirección interna y no con
+        // Win+A: abierta con el teclado, Windows marca la primera opción con un recuadro de selección
+        static void AbrirConfigRapida()
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("ms-actioncenter:controlcenter/&showFooter=true");
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+            catch { Teclas.Win(0x41); return; } // respaldo: Win+A
+            // Abierto así, Windows no le da el foco y el panel no se entera de los clics afuera.
+            // Se vigila el ratón: con un clic fuera del panel, se cierra (Win+A lo abre y lo cierra)
+            int vueltas = 0; bool visto = false, antes = true;
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 40;
+            t.Tick += delegate
+            {
+                vueltas++;
+                IntPtr panel = VentanaShell.PanelVisible();
+                if (panel == IntPtr.Zero)
+                {
+                    if (visto || vueltas > 50) { t.Stop(); t.Dispose(); } // ya se cerró (o nunca apareció)
+                    return;
+                }
+                if (!visto) { visto = true; VentanaShell.Enfocar(panel); }
+                bool boton = (VentanaShell.Boton(0x01) || VentanaShell.Boton(0x02));
+                bool nuevo = boton && !antes; antes = boton;
+                if (nuevo && !VentanaShell.Contiene(panel, Cursor.Position))
+                {
+                    t.Stop(); t.Dispose();
+                    Teclas.Win(0x41);
+                }
+                if (vueltas > 3000) { t.Stop(); t.Dispose(); } // 2 minutos: deja de vigilar
+            };
+            t.Start();
+        }
+
         // ---------- Efecto de presionar un botón ----------
         // El botón se hunde un poco (se achica y oscurece) mientras se mantiene apretado y vuelve con un
         // pequeño rebote al soltarlo. Se aplica sobre la imagen ya dibujada, así sirve para cualquier botón.
@@ -3046,7 +3147,7 @@ namespace BarraIOS
 
             // Efecto de presionar en los botones del notch
             RectangleF boton = RectangleF.Empty;
-            foreach (RectangleF r in new RectangleF[] { pin.bPlay, pin.bPrev, pin.bNext, pin.bMute, pin.bBandeja, pin.bSalida })
+            foreach (RectangleF r in new RectangleF[] { pin.bPlay, pin.bPrev, pin.bNext, pin.bMute, pin.bBandeja, pin.bSalida, pin.bRed })
                 if (!r.IsEmpty && r.Contains(p)) { boton = r; break; }
             if (boton.IsEmpty && pin.Pestana == 2)
             {
@@ -3056,6 +3157,7 @@ namespace BarraIOS
             if (!boton.IsEmpty) Presionar(boton);
 
             if (E.Notch && pin.bBandeja.Contains(p)) { Despues(110, delegate { Cambiar(Modo.Oculto); barra.AbrirBandeja(); }); return; }
+            if (E.Notch && pin.bRed.Contains(p)) { Despues(110, delegate { Cambiar(Modo.Oculto); AbrirConfigRapida(); }); return; }
             if (pin.segInicio.Contains(p)) { pin.Pestana = 0; Config.GuardarInt("Pestana", 0); }
             else if (pin.segTrabajo.Contains(p)) { pin.Pestana = 1; Config.GuardarInt("Pestana", 1); }
             else if (pin.segControl.Contains(p)) { pin.Pestana = 2; Config.GuardarInt("Pestana", 2); }
